@@ -52,6 +52,10 @@ See the full [`docker/.env.example`](docker/.env.example) for every variable.
 5. Each MCP tool checks the user's effective access for the targeted collection
    and forwards the request to Qdrant using the derived JWT.
 
+A user whose roles carry no grant is authenticated all the same: the derived
+JWT holds no access rule, `list_collections` returns an empty list and every
+other tool answers `forbidden`.
+
 ### Token validation
 
 Tokens are validated with [PyJWT](https://pyjwt.readthedocs.io/) against the keys

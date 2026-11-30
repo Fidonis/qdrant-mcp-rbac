@@ -31,7 +31,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "refuse with 'forbidden' errors when the logged-in user lacks the required "
     "grant. Use the available tools to inspect collections, run vector searches, "
     "and (for admins) manage ACL grants. Be concise. When a tool error mentions "
-    "'forbidden' or 'no_mapped_roles', tell the user which role/grant is "
+    "'forbidden', tell the user which role/grant is "
     "missing instead of retrying blindly. "
     "IMPORTANT: When the user asks to search a collection with a text or natural-language "
     "query, always use 'search_collection_by_text' (which accepts a 'query' string). "

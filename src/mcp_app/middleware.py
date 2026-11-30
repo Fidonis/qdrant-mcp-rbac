@@ -71,13 +71,10 @@ class OIDCAuthMiddleware:
             await _respond_json(send, 500, {"error": "auth_internal_error"})
             return
 
-        if not qdrant_token.has_global_manage and not qdrant_token.access_rules:
-            logger.info(
-                "Rejecting authenticated user without any mapped roles: sub=%s",
-                claims.sub,
-            )
-            await _respond_json(send, 403, {"error": "no_mapped_roles"})
-            return
+        # A person whose roles map to no grant is authenticated all the same:
+        # the token carries no access rule, so each tool refuses every
+        # collection itself, and a question about the person's own rights is
+        # answered ("none") instead of failing the whole request.
 
         # Starlette initializes scope["state"] as a dict on first access via
         # Request.state. Pre-populating it here is equivalent.
