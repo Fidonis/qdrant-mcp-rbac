@@ -31,6 +31,15 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:$PATH"
 
+# Debian security fixes the base image does not carry yet, each raised to
+# exactly the fixed version (nothing else is upgraded):
+#   libzstd1 1.5.7+dfsg-1+deb13u1  CVE-2026-124851
+# Drop a line once the python:3.12-slim base ships the version itself.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends --only-upgrade \
+        libzstd1=1.5.7+dfsg-1+deb13u1 \
+    && rm -rf /var/lib/apt/lists/*
+
 # The MCP server needs no root capabilities; run it as an unprivileged user.
 RUN groupadd --system app \
     && useradd --system --gid app --home-dir /app --shell /usr/sbin/nologin app
