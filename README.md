@@ -257,13 +257,17 @@ src/                       # uv project: the FastMCP server
   mcp_app/                 # named `mcp_app` to avoid shadowing the installed `mcp` SDK
     server.py              # FastMCP instance + Starlette app wiring
     tools.py               # MCP tools: data tools + ACL admin tools
+    access.py              # describe_access / check_access: the caller's own rights
     middleware.py          # ASGI auth middleware: OIDC → Qdrant JWT
 
 tests/                     # pytest suite, run from src/ (kept out of the Docker image)
+  conftest.py              # The whole app over MCP, with a fake Qdrant
   fakes/oidc.py            # In-process OIDC issuer: RSA key, JWKS, token minting
+  test_access.py
   test_doc_filter.py
   test_facet.py
   test_jwt_builder.py
+  test_middleware.py
   test_oidc_validator.py
   test_scroll.py
 
@@ -426,6 +430,30 @@ if it is missing, so no manual step is needed.
 Mutations invalidate the local cache immediately; out-of-band edits to the ACL
 collection (e.g. via the Qdrant API directly) become visible after at most
 `RBAC_ACL_CACHE_TTL` seconds.
+
+### Standard operations: your own rights
+
+`describe_access` and `check_access` answer with the rights of the person in the
+token, as this server enforces them (roles → grants → collections). They return
+collection names, role names and rights only, never points or payloads. A
+collection the person holds no grant on, one that does not exist and the system
+collections look the same: absent, or not allowed.
+
+| Tool | Answer |
+|---|---|
+| `describe_access()` | `{scopes, as_of}`; one scope per set of rights: `{resource_type: "collection", ids_or_pattern: [names], rights}`. With global manage also `{resource_type: "acl_grant", ids_or_pattern: "*", rights}`: the grants of every role. A person without grants gets no scope. |
+| `check_access(resources, right)` | `{results}`: for 1 to 100 resources `{type, id}` (type `collection` with the collection name, or `acl_grant` with a role) and one right (`read`, `write`, `delete`), one `{type, id, allowed}` per asked resource, in the asked order. |
+
+The rights follow the access level of the person's grant on a collection:
+
+- `r`: `read` (`get_collection_info`, the searches, `scroll_collection`,
+  `list_documents`).
+- `rw`: `read`, `write` (`upsert_points`) and `delete` (`delete_points`).
+- Global manage (`RBAC_ADMIN_ROLE` or a grant with access `m`): all three on every
+  collection, and on the grants of every role (`list_acl`, `grant_access`,
+  `revoke_access`). Without global manage there is no right on any `acl_grant`.
+
+A `doc_policy` narrows which points a read returns, not the right on the collection.
 
 ## Local development with docker-compose
 

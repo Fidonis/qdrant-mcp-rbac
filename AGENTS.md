@@ -28,6 +28,7 @@ qdrant-mcp-rbac/
 │   ├── mcp_app/
 │   │   ├── server.py       # FastMCP instance; Starlette app assembly
 │   │   ├── tools.py        # MCP tool definitions (data tools + admin tools)
+│   │   ├── access.py       # describe_access / check_access: the caller's own rights
 │   │   └── middleware.py   # ASGI auth middleware: validate token, derive JWT
 │   ├── qdrant/
 │   │   ├── client.py       # Per-request JWT-scoped async client factory
@@ -35,10 +36,13 @@ qdrant-mcp-rbac/
 │   │   └── meta.py         # Read/write helpers for _collection_meta
 │   └── pyproject.toml      # uv project config; ruff, mypy, pytest settings
 ├── tests/                  # pytest suite (sibling to src/)
+│   ├── conftest.py         # The whole app over MCP, with a fake Qdrant
 │   ├── fakes/oidc.py       # In-process OIDC issuer: RSA keypair, JWKS, token minting
+│   ├── test_access.py      # describe_access / check_access
 │   ├── test_doc_filter.py  # Unit tests for document-level filter building
 │   ├── test_facet.py       # Faceting (document inventory) tests
 │   ├── test_jwt_builder.py # Qdrant JWT minting from OIDC claims and ACL grants
+│   ├── test_middleware.py  # Auth middleware: who is admitted, tools without grants
 │   ├── test_oidc_validator.py # OIDC token validation against a fake JWKS
 │   └── test_scroll.py      # Scroll-with-filter tests
 ├── demo/
@@ -177,11 +181,16 @@ uv run pytest -q
 
 | File | What it covers |
 |---|---|
+| `tests/test_access.py` | `describe_access` / `check_access`: rights per access level, global manage, no grants, unknown and system collections |
 | `tests/test_doc_filter.py` | Document-level filter building and policy merging |
 | `tests/test_facet.py` | Faceting (document inventory via Qdrant facets) |
 | `tests/test_jwt_builder.py` | Qdrant JWT minting: admin role, ACL grants, multi-grant merging |
+| `tests/test_middleware.py` | Auth middleware: missing token, `/health`, a person without grants |
 | `tests/test_oidc_validator.py` | OIDC validation: signature, expiry, audience, issuer, key rotation, algorithm confusion |
 | `tests/test_scroll.py` | Point scrolling with payload filters |
+
+`tests/conftest.py` drives the whole app over MCP (JSON-RPC over HTTP) with the
+OIDC validation, the ACL mapping and Qdrant replaced by fixed answers.
 
 Integration tests that hit Qdrant require `QDRANT_URL` to point at a running instance.
 

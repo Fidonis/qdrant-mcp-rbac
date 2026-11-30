@@ -1,15 +1,19 @@
-"""MCP tool definitions backed by Qdrant operations."""
+"""MCP tool definitions backed by Qdrant operations.
+
+The standard operations ``describe_access`` and ``check_access`` answer with
+the caller's own rights (:mod:`mcp_app.access`).
+"""
 from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_request
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import FieldCondition, Filter, MatchValue, PointStruct
 
@@ -29,6 +33,7 @@ from qdrant import collections as qcoll
 from qdrant import meta as qmeta
 from qdrant.client import qdrant_client
 
+from . import access
 from .middleware import STATE_CLAIMS, STATE_QDRANT_TOKEN
 
 logger = logging.getLogger(__name__)
@@ -462,7 +467,41 @@ def register_tools(
         await resolver.invalidate()
         return {"status": "invalidated"}
 
+    # ------------- standard operations: the caller's own rights -------------
+
+    @mcp.tool
+    async def describe_access() -> dict[str, Any]:
+        """Describe your own rights on this server: the collections you may read,
+        write (upsert points) or delete in (delete points), grouped by rights, and,
+        with global manage, the grants of every role (``acl_grant``, pattern ``*``).
+        Collection names and rights only, never points or payloads.
+        """
+        token = _require_qdrant_token()
+        return await access.describe_access(token, _existing_collections)
+
+    @mcp.tool
+    async def check_access(
+        resources: Annotated[
+            list[access.AccessResource], Field(min_length=1, max_length=access.CHECK_MAX)
+        ],
+        right: access.Right,
+    ) -> dict[str, Any]:
+        """Check one right (read, write or delete) on up to 100 resources, each
+        ``{type, id}`` with type ``collection`` (id = collection name) or
+        ``acl_grant`` (id = role): allowed or not for each, in the asked order. A
+        collection you hold no grant on and one that does not exist are both not
+        allowed.
+        """
+        token = _require_qdrant_token()
+        return await access.check_access(token, resources, right, _existing_collections)
+
     # --------------------- helpers (scoped to closure) --------------------
+
+    async def _existing_collections() -> list[str]:
+        """The collections Qdrant holds, without the server's own, via a service token."""
+        async with qdrant_client(qdrant_url, service_token_factory()) as client:
+            names = await qcoll.list_collection_names(client)
+        return [name for name in names if name not in system_collections]
 
     async def _ensure_facet_index(collection: str, field: str) -> None:
         """Ensure ``field`` is indexed so it can be faceted, via a service token.
