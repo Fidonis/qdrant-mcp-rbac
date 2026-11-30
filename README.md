@@ -52,6 +52,10 @@ See the full [`docker/.env.example`](docker/.env.example) for every variable.
 5. Each MCP tool checks the user's effective access for the targeted collection
    and forwards the request to Qdrant using the derived JWT.
 
+A user whose roles carry no grant is authenticated all the same: the derived
+JWT holds no access rule, `list_collections` returns an empty list and every
+other tool answers `forbidden`.
+
 ### Token validation
 
 Tokens are validated with [PyJWT](https://pyjwt.readthedocs.io/) against the keys
@@ -253,14 +257,21 @@ src/                       # uv project: the FastMCP server
   mcp_app/                 # named `mcp_app` to avoid shadowing the installed `mcp` SDK
     server.py              # FastMCP instance + Starlette app wiring
     tools.py               # MCP tools: data tools + ACL admin tools
+    operations.json        # declared operations: names, effects, input schemas
+    operations.py          # loads them; checks every call against its schema
+    access.py              # describe_access / check_access: the caller's own rights
     middleware.py          # ASGI auth middleware: OIDC → Qdrant JWT
 
 tests/                     # pytest suite, run from src/ (kept out of the Docker image)
+  conftest.py              # The whole app over MCP, with a fake Qdrant
   fakes/oidc.py            # In-process OIDC issuer: RSA key, JWKS, token minting
+  test_access.py
   test_doc_filter.py
   test_facet.py
   test_jwt_builder.py
+  test_middleware.py
   test_oidc_validator.py
+  test_operations.py
   test_scroll.py
 
 demo/                      # everything for the end-to-end demo
@@ -378,6 +389,17 @@ at an external OIDC provider. Every variable is documented in
 
 ## Tools
 
+Every tool is an operation of the catalog entry `qdrant.collections` that papaia
+declares for this server (`exposes:`, schema `exposes.v1`).
+[`src/mcp_app/operations.json`](src/mcp_app/operations.json) holds those
+declarations: `tools/list` reports exactly their input schemas (with
+`additionalProperties: false`) and the output schema `{type: object}`, and every
+call is checked against its schema before anything is sent to Qdrant. A call that
+does not fit is answered with `invalid_input: <field>: <rule>`, never with the
+value, for example `invalid_input: limit: maximum`. `null` for an optional field
+counts as left out. The MCP tool annotations follow the declared effect (`read`,
+`write`, `delete`, `check`) and retry class.
+
 ### Data tools
 
 | Tool | Required access |
@@ -410,6 +432,12 @@ if it is missing, so no manual step is needed.
 `upsert_points` and `delete_points` refuse to operate on system collections
 (`_rbac_acl`, `_collection_meta`) — use the admin tools or bootstrap instead.
 
+The declared limits: collection names and roles 1 to 255 characters, `limit` 1 to
+1000 (`list_documents`: 1 to 10000), a `vector` of 1 to 65536 numbers, a `query`
+of 1 to 8000 characters, 1 to 10000 `points` or `point_ids` per call, point ids
+as a string of at most 64 characters or an integer from 0. Numbers and booleans
+must be sent as such, not as strings.
+
 ### ACL admin tools (require global manage)
 
 | Tool | Effect |
@@ -422,6 +450,30 @@ if it is missing, so no manual step is needed.
 Mutations invalidate the local cache immediately; out-of-band edits to the ACL
 collection (e.g. via the Qdrant API directly) become visible after at most
 `RBAC_ACL_CACHE_TTL` seconds.
+
+### Standard operations: your own rights
+
+`describe_access` and `check_access` answer with the rights of the person in the
+token, as this server enforces them (roles → grants → collections). They return
+collection names, role names and rights only, never points or payloads. A
+collection the person holds no grant on, one that does not exist and the system
+collections look the same: absent, or not allowed.
+
+| Tool | Answer |
+|---|---|
+| `describe_access()` | `{scopes, as_of}`; one scope per set of rights: `{resource_type: "collection", ids_or_pattern: [names], rights}`. With global manage also `{resource_type: "acl_grant", ids_or_pattern: "*", rights}`: the grants of every role. A person without grants gets no scope. |
+| `check_access(resources, right)` | `{results}`: for 1 to 100 resources `{type, id}` (type `collection` with the collection name, or `acl_grant` with a role) and one right (`read`, `write`, `delete`), one `{type, id, allowed}` per asked resource, in the asked order. |
+
+The rights follow the access level of the person's grant on a collection:
+
+- `r`: `read` (`get_collection_info`, the searches, `scroll_collection`,
+  `list_documents`).
+- `rw`: `read`, `write` (`upsert_points`) and `delete` (`delete_points`).
+- Global manage (`RBAC_ADMIN_ROLE` or a grant with access `m`): all three on every
+  collection, and on the grants of every role (`list_acl`, `grant_access`,
+  `revoke_access`). Without global manage there is no right on any `acl_grant`.
+
+A `doc_policy` narrows which points a read returns, not the right on the collection.
 
 ## Local development with docker-compose
 

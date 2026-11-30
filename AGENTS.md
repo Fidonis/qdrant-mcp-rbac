@@ -28,6 +28,9 @@ qdrant-mcp-rbac/
 │   ├── mcp_app/
 │   │   ├── server.py       # FastMCP instance; Starlette app assembly
 │   │   ├── tools.py        # MCP tool definitions (data tools + admin tools)
+│   │   ├── operations.json # Declared operations of catalog entry qdrant.collections
+│   │   ├── operations.py   # Loads them; checks every call against its input schema
+│   │   ├── access.py       # describe_access / check_access: the caller's own rights
 │   │   └── middleware.py   # ASGI auth middleware: validate token, derive JWT
 │   ├── qdrant/
 │   │   ├── client.py       # Per-request JWT-scoped async client factory
@@ -35,11 +38,15 @@ qdrant-mcp-rbac/
 │   │   └── meta.py         # Read/write helpers for _collection_meta
 │   └── pyproject.toml      # uv project config; ruff, mypy, pytest settings
 ├── tests/                  # pytest suite (sibling to src/)
+│   ├── conftest.py         # The whole app over MCP, with a fake Qdrant
 │   ├── fakes/oidc.py       # In-process OIDC issuer: RSA keypair, JWKS, token minting
+│   ├── test_access.py      # describe_access / check_access
 │   ├── test_doc_filter.py  # Unit tests for document-level filter building
 │   ├── test_facet.py       # Faceting (document inventory) tests
 │   ├── test_jwt_builder.py # Qdrant JWT minting from OIDC claims and ACL grants
+│   ├── test_middleware.py  # Auth middleware: who is admitted, tools without grants
 │   ├── test_oidc_validator.py # OIDC token validation against a fake JWKS
+│   ├── test_operations.py  # Declared operations: tools/list, input checks, the tools answer
 │   └── test_scroll.py      # Scroll-with-filter tests
 ├── demo/
 │   ├── bootstrap/          # uv project: vectorise Markdown files into Qdrant
@@ -177,11 +184,17 @@ uv run pytest -q
 
 | File | What it covers |
 |---|---|
+| `tests/test_access.py` | `describe_access` / `check_access`: rights per access level, global manage, no grants, unknown and system collections |
 | `tests/test_doc_filter.py` | Document-level filter building and policy merging |
 | `tests/test_facet.py` | Faceting (document inventory via Qdrant facets) |
 | `tests/test_jwt_builder.py` | Qdrant JWT minting: admin role, ACL grants, multi-grant merging |
+| `tests/test_middleware.py` | Auth middleware: missing token, `/health`, a person without grants |
 | `tests/test_oidc_validator.py` | OIDC validation: signature, expiry, audience, issuer, key rotation, algorithm confusion |
+| `tests/test_operations.py` | Declared operations: `tools/list` against `operations.json`, annotations, unchanged parameters, `invalid_input` refusals, every tool answering |
 | `tests/test_scroll.py` | Point scrolling with payload filters |
+
+`tests/conftest.py` drives the whole app over MCP (JSON-RPC over HTTP) with the
+OIDC validation, the ACL mapping and Qdrant replaced by fixed answers.
 
 Integration tests that hit Qdrant require `QDRANT_URL` to point at a running instance.
 
@@ -199,6 +212,37 @@ async with qdrant_client(token=state.qdrant_token) as client:
 ```
 
 Each request gets a fresh, JWT-scoped client that is closed at the end of the tool call.
+
+### Declared operations
+
+Every tool is an operation of the catalog entry `qdrant.collections`, which the
+papaia core declares for its profile `rag` in `src/ai/rag/exposes.yaml`
+(schema `exposes.v1`). `src/mcp_app/operations.json` is generated from that
+entry: its `id` as `entry`, its `audience`, and per operation `name`, `version`,
+`effect`, `retry`, `input_schema` and `output_schema`, unchanged and in the
+declared order, written as JSON with two-space indent and a final newline.
+Regenerate it from `src/` with the papaia checkout next to this repository:
+
+```bash
+cd src
+uv run --frozen python - ../../papaia/src/ai/rag/exposes.yaml <<'PY'
+import json, sys, yaml
+exposes = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["exposes"]
+entry = next(e for e in exposes if e["id"] == "qdrant.collections")
+keys = ("name", "version", "effect", "retry", "input_schema", "output_schema")
+data = {"entry": entry["id"], "audience": entry["audience"],
+        "operations": [{k: op[k] for k in keys} for op in entry["operations"]]}
+with open("mcp_app/operations.json", "w", encoding="utf-8", newline="\n") as f:
+    f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+PY
+```
+
+`tools/list` reports exactly these schemas and every call is checked against its
+input schema before the tool runs (`mcp_app/operations.py`). A new tool is first
+declared there; then add its function to `register_tools()` in
+`mcp_app/tools.py` and to its `tools` list, where `declared_tool()` registers it
+under its declared name. Its parameters must accept everything the declared
+schema accepts.
 
 ### ACL cache invalidation
 

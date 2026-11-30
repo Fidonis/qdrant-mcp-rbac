@@ -96,10 +96,10 @@ expects (`OIDC_AUDIENCE` on the server side). Two common ways to ensure that:
 - Add an *Audience* mapper to the client that hard-codes the required
   audience (e.g. `mcp-server`).
 
-The user must also hold either the break-glass admin role
-(`RBAC_ADMIN_ROLE`, default `qdrant-admin`) or a role that has at least one
-grant in the ACL collection — otherwise the MCP server returns
-`403 no_mapped_roles`.
+To see any collection, the user must also hold either the break-glass admin
+role (`RBAC_ADMIN_ROLE`, default `qdrant-admin`) or a role that has a grant in
+the ACL collection. Without one, `list_collections` returns an empty list and
+every other tool answers `forbidden`.
 
 ## Tips
 

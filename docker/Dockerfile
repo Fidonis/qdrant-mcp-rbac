@@ -41,15 +41,17 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # The MCP server needs no root capabilities; run it as an unprivileged user.
-RUN groupadd --system app \
-    && useradd --system --gid app --home-dir /app --shell /usr/sbin/nologin app
+# uid and gid stay 999, the ids the system account had before, and USER names
+# them as numbers so a runtime can tell that the user is not root.
+RUN groupadd --system --gid 999 app \
+    && useradd --system --uid 999 --gid app --home-dir /app --shell /usr/sbin/nologin app
 
 WORKDIR /app
 
 COPY --from=builder /opt/venv /opt/venv
 COPY src/ /app/
 
-USER app
+USER 999:999
 
 # Ownership marker read by the MCP Registry at publish time; the value MUST
 # equal the `name` field in server.json or the publish is rejected.
