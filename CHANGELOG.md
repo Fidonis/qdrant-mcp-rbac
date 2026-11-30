@@ -12,6 +12,15 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Notable changes are collected here until the next release is cut. -->
 
+## [0.4.3] - 2026-11-30
+
+### Security
+- The image is built on the current `python:3.12-slim` (Debian 13.8), which
+  carries the fixed zlib1g (CVE-2026-85091, high), and raises libzstd1 to the
+  Debian security version 1.5.7+dfsg-1+deb13u1 (CVE-2026-124851, high). The
+  0.4.2 image carries both findings. No other package is added or upgraded;
+  the Python dependencies, the tools and the configuration are unchanged.
+
 ## [0.4.2] - 2026-11-15
 
 ### Changed
@@ -87,7 +96,8 @@ based on merged pull requests; this file mirrors the published releases.
   LLM to use `list_documents` for inventory questions and forbids fabricating
   document names
 
-[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.2...main
+[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.3...main
+[0.4.3]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.3.0...v0.4.0
