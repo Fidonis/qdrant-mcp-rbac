@@ -12,6 +12,64 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Notable changes are collected here until the next release is cut. -->
 
+## [0.5.0] - 2026-11-30
+
+### Added
+- `describe_access` and `check_access`, the standard operations of the catalog
+  entry `qdrant.collections`: the caller's own rights as this server enforces
+  them, with collection names, role names and rights only, never points or
+  payloads. A grant `r` gives `read` on its collection, `rw` gives `read`,
+  `write` and `delete`, and global manage (`RBAC_ADMIN_ROLE` or a grant `m`)
+  gives all three on every collection and on the grants of every role
+  (`acl_grant`). `describe_access` answers `{scopes, as_of}` with one scope per
+  set of rights; `check_access` answers one right on up to 100 resources
+  (`collection` or `acl_grant`) as `{results}` in the asked order. A collection
+  without a grant, one that does not exist and a system collection are all
+  absent, or not allowed.
+- `src/mcp_app/operations.json`: the 14 operations as papaia declares them for
+  this server (`exposes.v1`). `tools/list` reports exactly their input schemas
+  and the output schema `{type: object}`, tool annotations follow the declared
+  effect and retry class, and every call is checked against its schema before
+  Qdrant is called (`invalid_input: <field>: <rule>`, without the value).
+  The project context for contributors describes how to regenerate the file
+  from the declaration.
+
+### Changed
+- A person whose roles carry no grant is no longer refused with HTTP 403
+  `no_mapped_roles`. The request is authenticated: `list_collections` returns
+  an empty list, every other tool answers `forbidden`, `describe_access`
+  answers no scope and `check_access` not allowed.
+- Input outside the declared schemas is refused instead of being converted or
+  passed on: numbers and booleans sent as strings (for example
+  `"limit": "10"`, `"with_payload": "false"` or a vector of strings), a
+  collection name that is empty or longer than 255 characters, a role longer
+  than 255 characters, an empty `role` filter of `list_acl` (it matched no
+  grant before), a `vector` of more than 65536 numbers, a `query` of
+  more than 8000 characters, more than 10000 `points` or `point_ids`, a point
+  id that is a negative number or a string longer than 64 characters, and a
+  `doc_policy` with more than 100 conditions or 1000 values per condition.
+  The parameter names and the required parameters of the twelve tools are
+  unchanged.
+- Calls the tools refused before are refused with `invalid_input` now, for
+  example `invalid_input: limit: maximum` instead of `limit must be between 1
+  and 1000`. This covers a `limit` out of range, an empty `vector`, `points`
+  or `point_ids`, an empty role or collection of `grant_access` and
+  `revoke_access`, an invalid `access` or `doc_policy`, missing required
+  arguments and arguments the tool does not know.
+- `null` for an optional argument counts as left out; `null` for `limit` or
+  `with_payload` was refused before.
+- The image runs as uid and gid 999 named as numbers, the same user as
+  before (hadolint DL3066).
+- fastmcp (at least 3.4.10) and jsonschema (at least 4.26.0) are direct
+  dependencies. Both versions were locked before; the installed packages are
+  unchanged.
+
+### Fixed
+- `tools/list` reported input schemas derived from the Python signatures,
+  which differ from the catalog declaration (no limits or length bounds,
+  defaults and descriptions instead), and no tool annotations, so a client
+  that compares the tools with the catalog could not match them.
+
 ## [0.4.3] - 2026-11-30
 
 ### Security
@@ -96,7 +154,8 @@ based on merged pull requests; this file mirrors the published releases.
   LLM to use `list_documents` for inventory questions and forbids fabricating
   document names
 
-[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.3...main
+[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.0...main
+[0.5.0]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.0...v0.4.1
