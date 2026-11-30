@@ -94,6 +94,11 @@ class FakeQdrant:
         self._record("create_payload_index", **kwargs)
         return None
 
+    async def retrieve(self, **kwargs: Any) -> Any:
+        # The embedding metadata of a collection (qdrant.meta.read_meta).
+        self._record("retrieve", **kwargs)
+        return [SimpleNamespace(payload={"embedding_model": "test-embed", "vector_dimension": 2})]
+
 
 class McpClient:
     """A minimal MCP client over the streamable HTTP transport of the app."""

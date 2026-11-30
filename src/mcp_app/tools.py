@@ -1,7 +1,9 @@
 """MCP tool definitions backed by Qdrant operations.
 
-The standard operations ``describe_access`` and ``check_access`` answer with
-the caller's own rights (:mod:`mcp_app.access`).
+Every tool is an operation of the catalog entry ``qdrant.collections``
+(:mod:`mcp_app.operations`): its input schema is the declared one and is
+checked before the tool runs. The standard operations ``describe_access`` and
+``check_access`` answer with the caller's own rights (:mod:`mcp_app.access`).
 """
 from __future__ import annotations
 
@@ -35,6 +37,7 @@ from qdrant.client import qdrant_client
 
 from . import access
 from .middleware import STATE_CLAIMS, STATE_QDRANT_TOKEN
+from .operations import OPERATIONS, declared_tool
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +66,6 @@ def register_tools(
 
     # -------------------------- data tools --------------------------
 
-    @mcp.tool
     async def list_collections() -> dict[str, Any]:
         """List Qdrant collections the caller has at least read access to.
 
@@ -82,14 +84,12 @@ def register_tools(
             )
         }
 
-    @mcp.tool
     async def get_collection_info(collection: str) -> dict[str, Any]:
         """Return metadata for a single collection. Requires read access."""
         token = _require_access(collection, "r")
         async with qdrant_client(qdrant_url, token.token) as client:
             return await qcoll.get_info(client, collection=collection)
 
-    @mcp.tool
     async def search_collection(
         collection: str,
         vector: list[float],
@@ -98,10 +98,6 @@ def register_tools(
         with_payload: bool = True,
     ) -> dict[str, Any]:
         """Run a vector similarity search. Requires read access."""
-        if limit <= 0 or limit > 1000:
-            raise ToolError("limit must be between 1 and 1000")
-        if not vector:
-            raise ToolError("vector must be a non-empty list of floats")
         token = _require_access(collection, "r")
         effective_filter, deny_all = _apply_doc_policy(token, collection, query_filter)
         if deny_all:
@@ -117,7 +113,6 @@ def register_tools(
             )
         return {"results": results, "count": len(results)}
 
-    @mcp.tool
     async def search_collection_by_text(
         collection: str,
         query: str,
@@ -133,8 +128,6 @@ def register_tools(
         """
         if not query.strip():
             raise ToolError("query must be a non-empty string")
-        if limit <= 0 or limit > 1000:
-            raise ToolError("limit must be between 1 and 1000")
         token = _require_access(collection, "r")
 
         meta = await _fetch_collection_meta(collection)
@@ -169,7 +162,6 @@ def register_tools(
             )
         return {"results": results, "count": len(results)}
 
-    @mcp.tool
     async def scroll_collection(
         collection: str,
         limit: int = 50,
@@ -186,8 +178,6 @@ def register_tools(
         through the whole collection; a ``null`` ``next_offset`` means the last
         page was reached. Requires read access.
         """
-        if limit <= 0 or limit > 1000:
-            raise ToolError("limit must be between 1 and 1000")
         token = _require_access(collection, "r")
         effective_filter, deny_all = _apply_doc_policy(token, collection, query_filter)
         if deny_all:
@@ -203,7 +193,6 @@ def register_tools(
             )
         return {"results": results, "next_offset": next_offset}
 
-    @mcp.tool
     async def list_documents(
         collection: str,
         limit: int = 1000,
@@ -220,8 +209,6 @@ def register_tools(
         ``{"source": <file>, "chunks": <number of points>}``. Requires read
         access.
         """
-        if limit <= 0 or limit > 10000:
-            raise ToolError("limit must be between 1 and 10000")
         token = _require_access(collection, "r")
         effective_filter, deny_all = _apply_doc_policy(token, collection, query_filter)
         if deny_all:
@@ -252,7 +239,6 @@ def register_tools(
         documents = [{"source": h["value"], "chunks": h["count"]} for h in hits]
         return {"documents": documents, "count": len(documents)}
 
-    @mcp.tool
     async def upsert_points(
         collection: str,
         points: list[dict[str, Any]],
@@ -261,8 +247,6 @@ def register_tools(
 
         Each point must contain ``id``, ``vector``, and optionally ``payload``.
         """
-        if not points:
-            raise ToolError("points must be a non-empty list")
         if collection in system_collections:
             raise ToolError(
                 f"the system collection '{collection}' must not be modified "
@@ -280,14 +264,11 @@ def register_tools(
         async with qdrant_client(qdrant_url, token.token) as client:
             return await qcoll.upsert(client, collection=collection, points=structs)
 
-    @mcp.tool
     async def delete_points(
         collection: str,
         point_ids: list[str | int],
     ) -> dict[str, Any]:
         """Delete points by id. Requires read-write access."""
-        if not point_ids:
-            raise ToolError("point_ids must be a non-empty list")
         if collection in system_collections:
             raise ToolError(
                 f"the system collection '{collection}' must not be modified "
@@ -301,7 +282,6 @@ def register_tools(
 
     # --------------------------- ACL tools --------------------------
 
-    @mcp.tool
     async def list_acl(role: str | None = None) -> dict[str, Any]:
         """List role grants stored in the ACL collection. Admin only.
 
@@ -338,7 +318,6 @@ def register_tools(
                 raise
         return {"entries": entries, "count": len(entries)}
 
-    @mcp.tool
     async def grant_access(
         role: str,
         collection: str,
@@ -421,7 +400,6 @@ def register_tools(
         )
         return {"granted": entry.model_dump()}
 
-    @mcp.tool
     async def revoke_access(role: str, collection: str) -> dict[str, Any]:
         """Revoke a grant for ``(role, collection)``. Admin only.
 
@@ -431,12 +409,7 @@ def register_tools(
         ``{"removed": false}``.
         """
         token = _require_admin()
-        if (
-            not isinstance(role, str)
-            or not role.strip()
-            or not isinstance(collection, str)
-            or not collection.strip()
-        ):
+        if not role.strip() or not collection.strip():
             raise ToolError("role and collection must be non-empty strings")
         point_id = acl_point_id(role, collection)
         async with qdrant_client(qdrant_url, token.token) as client:
@@ -460,7 +433,6 @@ def register_tools(
         )
         return {"removed": True}
 
-    @mcp.tool
     async def refresh_acl() -> dict[str, Any]:
         """Force a reload of the in-memory ACL cache. Admin only."""
         _require_admin()
@@ -469,7 +441,6 @@ def register_tools(
 
     # ------------- standard operations: the caller's own rights -------------
 
-    @mcp.tool
     async def describe_access() -> dict[str, Any]:
         """Describe your own rights on this server: the collections you may read,
         write (upsert points) or delete in (delete points), grouped by rights, and,
@@ -479,7 +450,6 @@ def register_tools(
         token = _require_qdrant_token()
         return await access.describe_access(token, _existing_collections)
 
-    @mcp.tool
     async def check_access(
         resources: Annotated[
             list[access.AccessResource], Field(min_length=1, max_length=access.CHECK_MAX)
@@ -572,6 +542,30 @@ def register_tools(
         if not isinstance(embedding, list) or not embedding:
             raise ToolError("embedding endpoint returned an empty vector")
         return [float(x) for x in embedding]
+
+    # ------------------------- registration -------------------------
+
+    tools: list[Callable[..., Any]] = [
+        list_collections,
+        get_collection_info,
+        search_collection,
+        search_collection_by_text,
+        scroll_collection,
+        list_documents,
+        upsert_points,
+        delete_points,
+        list_acl,
+        grant_access,
+        revoke_access,
+        refresh_acl,
+        describe_access,
+        check_access,
+    ]
+    missing = set(OPERATIONS) - {fn.__name__ for fn in tools}
+    if missing:  # pragma: no cover - a declared operation without a tool is a bug
+        raise RuntimeError(f"declared operations without a tool: {sorted(missing)}")
+    for fn in tools:
+        mcp.add_tool(declared_tool(fn))
 
 
 # ---------------------------- helpers ----------------------------

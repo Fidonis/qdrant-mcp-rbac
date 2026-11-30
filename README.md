@@ -257,6 +257,8 @@ src/                       # uv project: the FastMCP server
   mcp_app/                 # named `mcp_app` to avoid shadowing the installed `mcp` SDK
     server.py              # FastMCP instance + Starlette app wiring
     tools.py               # MCP tools: data tools + ACL admin tools
+    operations.json        # declared operations: names, effects, input schemas
+    operations.py          # loads them; checks every call against its schema
     access.py              # describe_access / check_access: the caller's own rights
     middleware.py          # ASGI auth middleware: OIDC → Qdrant JWT
 
@@ -269,6 +271,7 @@ tests/                     # pytest suite, run from src/ (kept out of the Docker
   test_jwt_builder.py
   test_middleware.py
   test_oidc_validator.py
+  test_operations.py
   test_scroll.py
 
 demo/                      # everything for the end-to-end demo
@@ -386,6 +389,17 @@ at an external OIDC provider. Every variable is documented in
 
 ## Tools
 
+Every tool is an operation of the catalog entry `qdrant.collections` that papaia
+declares for this server (`exposes:`, schema `exposes.v1`).
+[`src/mcp_app/operations.json`](src/mcp_app/operations.json) holds those
+declarations: `tools/list` reports exactly their input schemas (with
+`additionalProperties: false`) and the output schema `{type: object}`, and every
+call is checked against its schema before anything is sent to Qdrant. A call that
+does not fit is answered with `invalid_input: <field>: <rule>`, never with the
+value, for example `invalid_input: limit: maximum`. `null` for an optional field
+counts as left out. The MCP tool annotations follow the declared effect (`read`,
+`write`, `delete`, `check`) and retry class.
+
 ### Data tools
 
 | Tool | Required access |
@@ -417,6 +431,12 @@ if it is missing, so no manual step is needed.
 
 `upsert_points` and `delete_points` refuse to operate on system collections
 (`_rbac_acl`, `_collection_meta`) — use the admin tools or bootstrap instead.
+
+The declared limits: collection names and roles 1 to 255 characters, `limit` 1 to
+1000 (`list_documents`: 1 to 10000), a `vector` of 1 to 65536 numbers, a `query`
+of 1 to 8000 characters, 1 to 10000 `points` or `point_ids` per call, point ids
+as a string of at most 64 characters or an integer from 0. Numbers and booleans
+must be sent as such, not as strings.
 
 ### ACL admin tools (require global manage)
 
