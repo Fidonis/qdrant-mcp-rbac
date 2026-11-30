@@ -320,7 +320,7 @@ Der Server startet mit `LOG_LEVEL=DEBUG` und debugpy attached.
 
 | Symptom | Wahrscheinliche Ursache | Lösung |
 |---|---|---|
-| `403 no_mapped_roles` | User hat keine ACL-Grants | Admin-Session öffnen, `grant_access` aufrufen (Schritt 5) |
+| `list_collections` leer, sonst `forbidden` | User hat keine ACL-Grants | Admin-Session öffnen, `grant_access` aufrufen (Schritt 5) |
 | `401 invalid_token` (audience) | `aud`-Claim fehlt | Audience-Mapper in Keycloak prüfen (Schritt 1b) |
 | `401 invalid_token` (signature) | JWKS-Issuer falsch | `OIDC_ISSUER_URL` in `src/.env` prüfen |
 | Qdrant: `Unauthorized` | JWT-Secret stimmt nicht | `QDRANT_JWT_SECRET` in `src/.env` und docker-compose-Env vergleichen |

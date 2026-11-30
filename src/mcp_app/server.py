@@ -63,7 +63,8 @@ def create_mcp(
             f"'{settings.rbac_acl_collection}'; admins (members of the "
             f"'{settings.rbac_admin_role}' role) bypass the ACL and may manage "
             "grants via the list_acl / grant_access / revoke_access / "
-            "refresh_acl tools."
+            "refresh_acl tools. describe_access and check_access answer with "
+            "the caller's own rights."
         ),
     )
     register_tools(mcp, settings, resolver, service_token_factory)
