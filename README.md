@@ -73,7 +73,15 @@ then its `jwks_uri`):
   provider does not reject freshly issued tokens.
 - **Key rotation**: keys are cached for `OIDC_JWKS_CACHE_TTL` seconds. A token
   with an unknown `kid` triggers exactly one JWKS refresh before it is rejected.
-- Roles are read from `realm_access.roles` and from every `resource_access.<client>.roles`.
+- Roles are read from `realm_access.roles` and from every `resource_access.<client>.roles`
+  by default. `OIDC_ROLE_SOURCE=realm` reads only the realm roles, `client` only the
+  client roles; `OIDC_ROLE_CLIENTS` limits the client roles to the named clients.
+  With the default, a client role of another application (for example `admin`)
+  matches a grant made for a realm role of the same name, so `realm` is the safer
+  choice where grants are made for realm roles.
+- Groups are read from the claim `OIDC_GROUPS_CLAIM` (default `groups`) for the
+  [identity filter](#identity-filter-per-person-and-group). A missing or malformed
+  claim means no groups; it never rejects the token.
 
 ### ACL collection schema
 
@@ -88,7 +96,14 @@ Each grant is one point in `_rbac_acl`. The point id is a deterministic
 
 - `r` – read-only
 - `rw` – read & write
-- `m` – manage (global; `collection` is informational, convention: `"*"`)
+- `m` – manage (global; stored for `collection` `"*"`)
+
+`grant_access` refuses `m` for any other collection, since such a grant would read
+like manage on one collection but grants manage on all of them. A grant of that
+kind stored by an earlier release keeps working and is logged when the ACL loads.
+
+A point whose payload has a field the server does not know is skipped, so a grant
+written by a later release is not applied half-understood.
 
 The collection is auto-created on first read by the server using a self-minted
 service token.
@@ -143,6 +158,9 @@ roles), the server merges their policies using the most-permissive rule:
   (default-deny grants are ignored).
 - Otherwise all grants are `default: "deny"` and their allow conditions
   are unioned.
+
+The [identity filter](#identity-filter-per-person-and-group) is not part of
+this merge: it applies on top of the merged policy, and no grant can lift it.
 
 #### Recommended payload field: `acl_tags`
 
@@ -229,6 +247,69 @@ Filtering on the `source` field (no `acl_tags` required):
 }
 ```
 
+### Identity filter (per person and group)
+
+A `doc_policy` is the same for everybody holding the role. Sources such as a file
+share grant rights per document and per person instead. For them, the server can
+filter by the caller's identity: every point lists the persons and the groups that
+may read it, and a caller sees exactly the points that list them.
+
+```jsonc
+// payload of a point in an identity collection
+{
+  "source": "offer-2026.pdf",
+  "acl_users": ["alice"],                  // RBAC_IDENTITY_USER_FIELD
+  "acl_groups": ["/sales", "/management"]  // RBAC_IDENTITY_GROUP_FIELD
+}
+```
+
+`RBAC_IDENTITY_COLLECTIONS` names the identity collections, as a comma-separated
+list of names or glob patterns (`nextcloud-*`). On these collections, every read
+by a caller without global manage (`search_collection`,
+`search_collection_by_text`, `scroll_collection`, `list_documents`) only returns
+points where
+
+- `acl_users` contains the caller's `preferred_username`
+  (`RBAC_IDENTITY_USER_CLAIM`: `preferred_username`, `sub` or `email`), or
+- `acl_groups` contains one of the caller's groups (claim `OIDC_GROUPS_CLAIM`),
+  except groups matching `RBAC_IDENTITY_GROUP_DENYLIST` (glob patterns, for
+  example `svc-*`).
+
+The filter is added as a further `must` clause to the grant's `doc_policy` and to
+the caller's `query_filter`, so all three apply. It does not take part in the
+[multi-role merge](#multi-role-merge): a second grant without `doc_policy` does
+not lift it. A point listing neither field is visible to nobody, and a caller with
+neither a user value nor a group sees nothing; neither case reaches Qdrant.
+
+What else changes on an identity collection, for callers without global manage:
+
+- `upsert_points` and `delete_points` are refused: the rights of a point are
+  written by the ingest, which writes to Qdrant directly.
+- A `query_filter` that addresses `acl_users` or `acl_groups` (at any depth) is
+  refused with `invalid_input: query_filter`.
+- `acl_users` and `acl_groups` are removed from returned payloads.
+
+On first use per collection, the server creates keyword payload indexes on both
+fields, so Qdrant evaluates the filter by index during the vector search instead
+of scanning. Rights changes only change these two fields: the ingest can update
+them with `set_payload`, without re-embedding.
+
+**Rollback safety.** `grant_access` marks every grant on an identity collection
+with `"identity_filter": "v1"` in its `doc_policy`; a grant without a
+`doc_policy` is stored as `{"default": "allow", "identity_filter": "v1"}`. The
+marker has two effects:
+
+- This server applies the identity filter to a marked grant even when its
+  collection is no longer listed in `RBAC_IDENTITY_COLLECTIONS`.
+- Releases 0.2.0 to 0.5.0 reject the unknown field and skip the whole grant, so
+  after a rollback the collection serves nothing instead of everything.
+
+Callers cannot set the marker themselves. Grants on an identity collection made
+before it was configured are filtered all the same, but a rollback would serve
+them unfiltered; the server logs them when the ACL loads, and calling
+`grant_access` again for them adds the marker. Writers of the ACL collection
+other than this server must keep `doc_policy` as stored.
+
 ## Layout
 
 The repo separates the production server (`src/`) from demo material (`demo/`).
@@ -250,6 +331,8 @@ src/                       # uv project: the FastMCP server
     oidc.py                # JWKS-based OIDC token validator (PyJWT)
     acl.py                 # AclResolver: TTL-cached read of the ACL collection
     jwt_builder.py         # Builds Qdrant JWTs from claims + ACL mapping
+    doc_filter.py          # doc_policy → Qdrant filter, multi-grant merge
+    identity.py            # identity filter: points per person and group
   qdrant/
     client.py              # AsyncQdrantClient factory (per-request, JWT-scoped)
     collections.py         # Thin async wrappers around Qdrant collection operations
@@ -268,10 +351,13 @@ tests/                     # pytest suite, run from src/ (kept out of the Docker
   test_access.py
   test_doc_filter.py
   test_facet.py
+  test_identity.py
+  test_identity_qdrant.py  # against a real Qdrant, see Testing in AGENTS.md
   test_jwt_builder.py
   test_middleware.py
   test_oidc_validator.py
   test_operations.py
+  test_role_source.py
   test_scroll.py
 
 demo/                      # everything for the end-to-end demo
@@ -334,6 +420,9 @@ Important variables:
 | `OIDC_ISSUER_URL` | Keycloak realm URL, e.g. `https://kc.example.com/realms/myrealm` |
 | `OIDC_AUDIENCE` | Expected `aud` claim, e.g. `mcp-server` |
 | `OIDC_JWKS_CACHE_TTL` | Cache TTL of the OIDC discovery document and JWKS (default 3600 s) |
+| `OIDC_ROLE_SOURCE` | Roles from `both` (default), `realm` or `client` |
+| `OIDC_ROLE_CLIENTS` | Comma-separated clients whose client roles count (default: all) |
+| `OIDC_GROUPS_CLAIM` | Claim listing the caller's groups (default `groups`) |
 | `QDRANT_URL` | Qdrant HTTP endpoint |
 | `QDRANT_JWT_SECRET` | Signing secret — **must equal Qdrant's `service.api_key`**; use at least 32 bytes, PyJWT warns about shorter HS256 keys (e.g. `openssl rand -hex 32`) |
 | `QDRANT_JWT_TTL` | Lifetime of the Qdrant JWTs derived per request (default 3600 s, minimum 60) |
@@ -346,6 +435,11 @@ Important variables:
 | `RBAC_ACL_COLLECTION` | Qdrant collection storing grants (default `_rbac_acl`) |
 | `RBAC_ACL_CACHE_TTL` | In-memory ACL cache TTL (default 60 s) |
 | `RBAC_SERVICE_TOKEN_TTL` | TTL of server-minted service tokens for ACL reads (default 300 s) |
+| `RBAC_IDENTITY_COLLECTIONS` | Collections filtered by identity, names or glob patterns (default: none) |
+| `RBAC_IDENTITY_USER_FIELD` | Payload field listing the persons (default `acl_users`) |
+| `RBAC_IDENTITY_USER_CLAIM` | Claim matched against it: `preferred_username` (default), `sub`, `email` |
+| `RBAC_IDENTITY_GROUP_FIELD` | Payload field listing the groups (default `acl_groups`) |
+| `RBAC_IDENTITY_GROUP_DENYLIST` | Glob patterns of groups that never count (default: none) |
 
 ### Run
 
@@ -430,7 +524,8 @@ document spans many chunks. Faceting requires a keyword payload index on
 if it is missing, so no manual step is needed.
 
 `upsert_points` and `delete_points` refuse to operate on system collections
-(`_rbac_acl`, `_collection_meta`) — use the admin tools or bootstrap instead.
+(`_rbac_acl`, `_collection_meta`) — use the admin tools or bootstrap instead — and,
+without global manage, on [identity collections](#identity-filter-per-person-and-group).
 
 The declared limits: collection names and roles 1 to 255 characters, `limit` 1 to
 1000 (`list_documents`: 1 to 10000), a `vector` of 1 to 65536 numbers, a `query`
@@ -443,7 +538,7 @@ must be sent as such, not as strings.
 | Tool | Effect |
 |---|---|
 | `list_acl(role?)` | Return all grants, optionally filtered by role |
-| `grant_access(role, collection, access)` | Idempotently upsert one grant |
+| `grant_access(role, collection, access, doc_policy?)` | Idempotently upsert one grant; `m` only for `*`; marks grants on identity collections |
 | `revoke_access(role, collection)` | Remove a grant |
 | `refresh_acl()` | Force the in-memory cache to reload |
 

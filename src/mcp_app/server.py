@@ -10,6 +10,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from auth.acl import AclResolver
+from auth.identity import identity_filter_from_settings
 from auth.jwt_builder import QdrantJWTBuilder, mint_service_token
 from auth.oidc import ClaimMapping, OIDCValidator
 from config import Settings, split_list
@@ -44,6 +45,7 @@ def _build_components(
         acl_collection=settings.rbac_acl_collection,
         cache_ttl=settings.rbac_acl_cache_ttl,
         service_token_factory=service_token_factory,
+        identity_collection=identity_filter_from_settings(settings).configured_for,
     )
     builder = QdrantJWTBuilder(
         secret=settings.qdrant_jwt_secret,

@@ -74,6 +74,24 @@ class Settings(BaseSettings):
     # token can expire mid-load and the in-flight scroll will fail with 401.
     rbac_service_token_ttl: int = Field(default=300, ge=10)
 
+    # Identity filter (auth/identity.py). Comma-separated collection names or
+    # glob patterns whose points are visible only to the persons and groups
+    # they list. Empty: no collection is filtered by identity, unless one of
+    # its grants carries the identity marker.
+    rbac_identity_collections: str = ""
+    # Payload field listing the persons that may read a point, and the token
+    # claim it is matched against.
+    rbac_identity_user_field: str = Field(default="acl_users", min_length=1)
+    rbac_identity_user_claim: Literal["preferred_username", "sub", "email"] = (
+        "preferred_username"
+    )
+    # Payload field listing the groups that may read a point; matched against
+    # the claim OIDC_GROUPS_CLAIM.
+    rbac_identity_group_field: str = Field(default="acl_groups", min_length=1)
+    # Comma-separated glob patterns of groups that never count, for example
+    # technical groups of service accounts.
+    rbac_identity_group_denylist: str = ""
+
 
 def split_list(value: str) -> list[str]:
     """Split a comma-separated setting into its non-empty, stripped items."""

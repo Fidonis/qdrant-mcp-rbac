@@ -16,11 +16,12 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_request
 from pydantic import Field, ValidationError
-from qdrant_client.http.exceptions import UnexpectedResponse
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from qdrant_client.models import FieldCondition, Filter, MatchValue, PointStruct
 
 from auth.acl import ACL_SCROLL_PAGE_SIZE, AclResolver, acl_point_id, make_acl_point
 from auth.doc_filter import DENY_ALL, build_doc_filter, combine_with_user_filter
+from auth.identity import IDENTITY_MARKER, identity_filter_from_settings
 from auth.models import (
     AclEntry,
     CollectionAccess,
@@ -63,6 +64,9 @@ def register_tools(
     # Collections owned by the server itself — hidden from listings and
     # rejected by the generic mutation tools.
     system_collections = frozenset({acl_collection, meta_collection})
+    identity = identity_filter_from_settings(settings)
+    # Collections whose rights fields are known to be indexed in this process.
+    identity_indexed: set[str] = set()
 
     # -------------------------- data tools --------------------------
 
@@ -99,7 +103,9 @@ def register_tools(
     ) -> dict[str, Any]:
         """Run a vector similarity search. Requires read access."""
         token = _require_access(collection, "r")
-        effective_filter, deny_all = _apply_doc_policy(token, collection, query_filter)
+        effective_filter, deny_all, redact = await _read_filter(
+            token, collection, query_filter
+        )
         if deny_all:
             return {"results": [], "count": 0}
         async with qdrant_client(qdrant_url, token.token) as client:
@@ -111,6 +117,7 @@ def register_tools(
                 query_filter=effective_filter,
                 with_payload=with_payload,
             )
+        results = _redacted(results, redact)
         return {"results": results, "count": len(results)}
 
     async def search_collection_by_text(
@@ -147,7 +154,9 @@ def register_tools(
                 f"check that EMBEDDING_API_URL serves model '{model_name}'"
             )
 
-        effective_filter, deny_all = _apply_doc_policy(token, collection, query_filter)
+        effective_filter, deny_all, redact = await _read_filter(
+            token, collection, query_filter
+        )
         if deny_all:
             return {"results": [], "count": 0}
 
@@ -160,6 +169,7 @@ def register_tools(
                 query_filter=effective_filter,
                 with_payload=with_payload,
             )
+        results = _redacted(results, redact)
         return {"results": results, "count": len(results)}
 
     async def scroll_collection(
@@ -179,7 +189,9 @@ def register_tools(
         page was reached. Requires read access.
         """
         token = _require_access(collection, "r")
-        effective_filter, deny_all = _apply_doc_policy(token, collection, query_filter)
+        effective_filter, deny_all, redact = await _read_filter(
+            token, collection, query_filter
+        )
         if deny_all:
             return {"results": [], "next_offset": None}
         async with qdrant_client(qdrant_url, token.token) as client:
@@ -191,7 +203,7 @@ def register_tools(
                 query_filter=effective_filter,
                 with_payload=with_payload,
             )
-        return {"results": results, "next_offset": next_offset}
+        return {"results": _redacted(results, redact), "next_offset": next_offset}
 
     async def list_documents(
         collection: str,
@@ -210,7 +222,7 @@ def register_tools(
         access.
         """
         token = _require_access(collection, "r")
-        effective_filter, deny_all = _apply_doc_policy(token, collection, query_filter)
+        effective_filter, deny_all, _ = await _read_filter(token, collection, query_filter)
         if deny_all:
             return {"documents": [], "count": 0}
         async with qdrant_client(qdrant_url, token.token) as client:
@@ -261,6 +273,7 @@ def register_tools(
                 "optionally 'payload'"
             ) from None
         token = _require_access(collection, "rw")
+        _refuse_identity_write(token, collection)
         async with qdrant_client(qdrant_url, token.token) as client:
             return await qcoll.upsert(client, collection=collection, points=structs)
 
@@ -275,6 +288,7 @@ def register_tools(
                 "through this tool"
             )
         token = _require_access(collection, "rw")
+        _refuse_identity_write(token, collection)
         async with qdrant_client(qdrant_url, token.token) as client:
             return await qcoll.delete(
                 client, collection=collection, point_ids=point_ids
@@ -364,6 +378,10 @@ def register_tools(
             ]}
 
         Omit ``doc_policy`` (or pass ``null``) to grant access to all documents.
+
+        A manage grant (``'m'``) is global and is refused for any collection
+        other than ``'*'``. On an identity collection the stored ``doc_policy``
+        carries the marker ``identity_filter`` (see ``auth/identity.py``).
         """
         token = _require_admin()
         if access == "m" and collection != "*":
@@ -372,6 +390,13 @@ def register_tools(
             raise ToolError(
                 "invalid_input: collection: a manage grant ('m') is global; "
                 "store it for collection '*'"
+            )
+        if access != "m" and identity.configured_for(collection):
+            # The marker keeps the grant behind the identity filter even if the
+            # configuration changes, and makes releases without the filter skip
+            # the grant instead of serving the collection unfiltered.
+            doc_policy = (doc_policy or DocPolicy(default="allow")).model_copy(
+                update={"identity_filter": IDENTITY_MARKER}
             )
         try:
             entry = AclEntry(
@@ -473,6 +498,86 @@ def register_tools(
         return await access.check_access(token, resources, right, _existing_collections)
 
     # --------------------- helpers (scoped to closure) --------------------
+
+    def _identity_applies(token: QdrantToken, collection: str) -> bool:
+        """True when reads of ``collection`` by this caller are identity-filtered."""
+        if token.has_global_manage:
+            return False
+        if identity.configured_for(collection):
+            return True
+        rule = _find_rule(token.access_rules, collection)
+        return rule is not None and rule.identity_required
+
+    async def _read_filter(
+        token: QdrantToken,
+        collection: str,
+        user_filter: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any] | None, bool, bool]:
+        """The filter for a read: ``(effective_filter, deny_all, redact)``.
+
+        Outside identity collections this is the doc policy combined with the
+        caller's filter, as before. On an identity collection the identity
+        filter is added as a further ``must`` clause and the rights fields are
+        to be removed from the results.
+        """
+        if not _identity_applies(token, collection):
+            effective, deny_all = _apply_doc_policy(token, collection, user_filter)
+            return effective, deny_all, False
+        referenced = identity.referenced_fields(user_filter)
+        if referenced:
+            raise ToolError(
+                f"invalid_input: query_filter: {', '.join(sorted(referenced))} "
+                "holds the rights of a point and cannot be filtered on"
+            )
+        parts: list[dict[str, Any]] = []
+        if user_filter:
+            parts.append(user_filter)
+        rule = _find_rule(token.access_rules, collection)
+        if rule is not None and rule.doc_policy is not None:
+            doc_filter = build_doc_filter(rule.doc_policy)
+            if doc_filter is DENY_ALL:
+                return None, True, True
+            if doc_filter is not None:
+                parts.append(cast("Filter", doc_filter).model_dump(exclude_none=True))
+        identity_part = identity.build(_require_claims())
+        if identity_part is DENY_ALL:
+            return None, True, True
+        parts.append(cast("Filter", identity_part).model_dump(exclude_none=True))
+        await _ensure_identity_indexes(collection)
+        return {"must": parts}, False, True
+
+    async def _ensure_identity_indexes(collection: str) -> None:
+        """Index the rights fields once per process so the filter uses the index."""
+        if collection in identity_indexed:
+            return
+        try:
+            for field in sorted(identity.fields):
+                await _ensure_facet_index(collection, field)
+        except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+            # The filter is correct without the index, only slower; the next
+            # read tries again.
+            logger.warning(
+                "Could not index the rights fields of collection '%s': %s",
+                collection,
+                exc.__class__.__name__,
+            )
+            return
+        identity_indexed.add(collection)
+
+    def _redacted(results: list[dict[str, Any]], redact: bool) -> list[dict[str, Any]]:
+        if not redact:
+            return results
+        return [
+            {**point, "payload": identity.redact(point.get("payload"))} for point in results
+        ]
+
+    def _refuse_identity_write(token: QdrantToken, collection: str) -> None:
+        if _identity_applies(token, collection):
+            raise ToolError(
+                f"forbidden: points of collection '{collection}' carry the rights "
+                "of their documents and are written by the ingest only; global "
+                "manage is required"
+            )
 
     async def _existing_collections() -> list[str]:
         """The collections Qdrant holds, without the server's own, via a service token."""
