@@ -352,7 +352,7 @@ tests/                     # pytest suite, run from src/ (kept out of the Docker
   test_doc_filter.py
   test_facet.py
   test_identity.py
-  test_identity_qdrant.py  # against a real Qdrant, see Testing in AGENTS.md
+  test_identity_qdrant.py  # against a real Qdrant (needs QDRANT_URL, else skipped)
   test_jwt_builder.py
   test_middleware.py
   test_oidc_validator.py
