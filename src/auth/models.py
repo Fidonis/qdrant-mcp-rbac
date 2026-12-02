@@ -1,9 +1,15 @@
 """Pydantic models used by the auth layer."""
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 
 QdrantAccessLevel = Literal["r", "rw", "m"]
 DocPolicyDefault = Literal["allow", "deny"]
@@ -18,6 +24,7 @@ class OIDCClaims(BaseModel):
     preferred_username: str | None = None
     realm_roles: list[str] = Field(default_factory=list)
     client_roles: list[str] = Field(default_factory=list)
+    groups: list[str] = Field(default_factory=list)
 
     @property
     def all_roles(self) -> list[str]:
@@ -51,6 +58,19 @@ class DocPolicy(BaseModel):
 
     default: DocPolicyDefault
     conditions: list[DocCondition] = Field(default_factory=list)
+    # Set by the server, never by a caller, on every grant for an identity
+    # collection (see auth/identity.py). Releases that predate it reject the
+    # unknown field and skip the whole grant, which keeps a rollback closed.
+    identity_filter: Literal["v1"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_marker(self, handler: SerializerFunctionWrapHandler) -> Any:
+        # Without the marker the stored shape stays exactly what earlier
+        # releases (and other writers of the ACL collection) read and write.
+        data = handler(self)
+        if isinstance(data, dict) and data.get("identity_filter") is None:
+            data.pop("identity_filter", None)
+        return data
 
 
 class CollectionAccess(BaseModel):
@@ -59,6 +79,9 @@ class CollectionAccess(BaseModel):
     collection: str
     access: QdrantAccessLevel
     doc_policy: DocPolicy | None = None
+    # True when one of the grants behind this rule carries the identity
+    # marker: the identity filter then applies whatever the configuration.
+    identity_required: bool = False
 
 
 class AclEntry(BaseModel):
@@ -70,9 +93,12 @@ class AclEntry(BaseModel):
 
     ``doc_policy`` is optional. When present, reads on this collection are
     filtered to the documents the policy admits.
+
+    Unknown fields are refused, so a grant written by a later release with a
+    field this one does not understand is skipped rather than half-applied.
     """
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     role: str = Field(min_length=1)
     collection: str = Field(min_length=1)
