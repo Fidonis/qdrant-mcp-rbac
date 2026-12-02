@@ -164,6 +164,13 @@ class AclResolver:
 
         mapping: dict[str, list[CollectionAccess]] = {}
         for entry in entries:
+            if entry.access == "m" and entry.collection != "*":
+                logger.warning(
+                    "ACL grant role=%s access=m is stored for collection '%s' "
+                    "but grants global manage; store it for '*'",
+                    entry.role,
+                    entry.collection,
+                )
             mapping.setdefault(entry.role, []).append(
                 CollectionAccess(
                     collection=entry.collection,

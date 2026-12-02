@@ -18,6 +18,7 @@ class OIDCClaims(BaseModel):
     preferred_username: str | None = None
     realm_roles: list[str] = Field(default_factory=list)
     client_roles: list[str] = Field(default_factory=list)
+    groups: list[str] = Field(default_factory=list)
 
     @property
     def all_roles(self) -> list[str]:

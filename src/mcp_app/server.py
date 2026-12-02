@@ -11,8 +11,8 @@ from starlette.responses import JSONResponse
 
 from auth.acl import AclResolver
 from auth.jwt_builder import QdrantJWTBuilder, mint_service_token
-from auth.oidc import OIDCValidator
-from config import Settings
+from auth.oidc import ClaimMapping, OIDCValidator
+from config import Settings, split_list
 
 from .middleware import OIDCAuthMiddleware
 from .tools import register_tools
@@ -28,6 +28,11 @@ def _build_components(
         issuer_url=settings.oidc_issuer_url,
         audience=settings.oidc_audience,
         jwks_cache_ttl=settings.oidc_jwks_cache_ttl,
+        claim_mapping=ClaimMapping(
+            role_source=settings.oidc_role_source,
+            role_clients=frozenset(split_list(settings.oidc_role_clients)),
+            groups_claim=settings.oidc_groups_claim,
+        ),
     )
     service_token_factory = partial(
         mint_service_token,

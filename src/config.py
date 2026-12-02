@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -22,6 +23,16 @@ class Settings(BaseSettings):
     oidc_issuer_url: str = Field(min_length=1)
     oidc_audience: str = Field(min_length=1)
     oidc_jwks_cache_ttl: int = Field(default=3600, ge=0)
+    # Where roles are read from in the token: realm roles (`realm_access`),
+    # client roles (`resource_access`) or both. `both` keeps the behaviour of
+    # earlier releases; `realm` stops a client role of another application
+    # from matching a grant made for a realm role of the same name.
+    oidc_role_source: Literal["both", "realm", "client"] = "both"
+    # Comma-separated client ids whose client roles count. Empty: every client
+    # in the token.
+    oidc_role_clients: str = ""
+    # Claim listing the caller's groups (identity filter, see below).
+    oidc_groups_claim: str = Field(default="groups", min_length=1)
 
     # Qdrant
     qdrant_url: str = Field(min_length=1)
@@ -62,6 +73,11 @@ class Settings(BaseSettings):
     # Must comfortably outlast a full ACL scroll under load, otherwise the
     # token can expire mid-load and the in-flight scroll will fail with 401.
     rbac_service_token_ttl: int = Field(default=300, ge=10)
+
+
+def split_list(value: str) -> list[str]:
+    """Split a comma-separated setting into its non-empty, stripped items."""
+    return [item.strip() for item in value.split(",") if item.strip()]
 
 
 @lru_cache(maxsize=1)

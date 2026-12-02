@@ -366,6 +366,13 @@ def register_tools(
         Omit ``doc_policy`` (or pass ``null``) to grant access to all documents.
         """
         token = _require_admin()
+        if access == "m" and collection != "*":
+            # A manage grant is global whatever collection it names; storing
+            # it under a collection name would suggest a narrower right.
+            raise ToolError(
+                "invalid_input: collection: a manage grant ('m') is global; "
+                "store it for collection '*'"
+            )
         try:
             entry = AclEntry(
                 role=role,
