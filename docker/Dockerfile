@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- builder: resolve and install dependencies into an isolated venv ----
-FROM python:3.12-slim AS builder
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
 
 # Pinned uv release so dependency resolution is reproducible across rebuilds.
 COPY --from=ghcr.io/astral-sh/uv:0.9.24 /uv /usr/local/bin/uv
@@ -23,7 +23,7 @@ COPY src/pyproject.toml src/uv.lock ./
 RUN uv sync --frozen --no-dev
 
 # ---- runtime: minimal image with just the venv and the application code ----
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
 
 # PATH puts the venv first; the two PYTHON* vars keep the container quiet and
 # stateless (no .pyc files, unbuffered stdout for predictable log capture).
@@ -33,11 +33,17 @@ ENV PYTHONUNBUFFERED=1 \
 
 # Debian security fixes the base image does not carry yet, each raised to
 # exactly the fixed version (nothing else is upgraded):
-#   libzstd1 1.5.7+dfsg-1+deb13u1  CVE-2026-124851
+#   libzstd1                 1.5.7+dfsg-1+deb13u1  CVE-2026-124851
+#   libssl3t64               3.5.10-1~deb13u1      CVE-2026-107494, CVE-2026-124709 (DSA-6682-1)
+#   openssl                  3.5.10-1~deb13u1      CVE-2026-107494, CVE-2026-124709 (DSA-6682-1)
+#   openssl-provider-legacy  3.5.10-1~deb13u1      CVE-2026-107494, CVE-2026-124709 (DSA-6682-1)
 # Drop a line once the python:3.12-slim base ships the version itself.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends --only-upgrade \
         libzstd1=1.5.7+dfsg-1+deb13u1 \
+        libssl3t64=3.5.10-1~deb13u1 \
+        openssl=3.5.10-1~deb13u1 \
+        openssl-provider-legacy=3.5.10-1~deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 
 # The MCP server needs no root capabilities; run it as an unprivileged user.
