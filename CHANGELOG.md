@@ -12,6 +12,18 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Notable changes are collected here until the next release is cut. -->
 
+## [0.5.1] - 2026-12-04
+
+### Security
+- The image raises `libssl3t64`, `openssl` and `openssl-provider-legacy` to
+  exactly 3.5.10-1~deb13u1 (CVE-2026-107494 and CVE-2026-124709, HIGH;
+  DSA-6682-1), the fixed OpenSSL of Debian 13. The `python:3.12-slim` base
+  carries 3.5.9-1~deb13u1 and no rebuilt base image exists yet.
+- Both stages of the image now pin `python:3.12-slim` by the digest of its
+  image index (`sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016`), the index the
+  tag pointed to on 2026-12-04, so a rebuild of this release starts from the
+  same base. The dependencies and the `libzstd1` upgrade stay as in 0.5.0.
+
 ## [0.5.0] - 2026-11-30
 
 ### Added
@@ -154,7 +166,8 @@ based on merged pull requests; this file mirrors the published releases.
   LLM to use `list_documents` for inventory questions and forbids fabricating
   document names
 
-[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.0...main
+[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.1...main
+[0.5.1]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.1...v0.4.2
