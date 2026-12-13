@@ -1,22 +1,31 @@
 name: License check
 
-# Two responsibilities:
-#   1. Generate THIRD_PARTY_LICENSES.md from the locked dependency set on
-#      every push to main and propose a PR if it has drifted.
-#   2. Fail any pull request that introduces a direct or transitive
+# Two responsibilities, both read-only (the workflow never writes to the
+# repository):
+#   1. Fail any pull request that introduces a direct or transitive runtime
 #      dependency under a copyleft license (GPL / LGPL / AGPL / OSL /
 #      EUPL / SSPL).
+#   2. Fail any pull request whose THIRD_PARTY_LICENSES.md differs from the
+#      list scripts/third-party-licenses.sh generates from the runtime
+#      dependencies locked in src/uv.lock. The pull request that changes the
+#      dependencies refreshes the file; the script's header names the commands.
+#
+# uv and pip-licenses are pinned, so the list changes only when the
+# dependencies change.
 
 on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, 'releases/**']
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+
+env:
+  UV_VERSION: "0.13.6"
+  PIP_LICENSES_VERSION: "5.5.5"
 
 jobs:
   copyleft-check:
@@ -32,7 +41,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install uv
-        run: pip install uv
+        run: pip install "uv==${UV_VERSION}"
 
       - name: Install src dependencies into a venv
         working-directory: src
@@ -40,13 +49,13 @@ jobs:
 
       - name: Install pip-licenses
         working-directory: src
-        run: uv pip install pip-licenses
+        run: uv pip install "pip-licenses==${PIP_LICENSES_VERSION}"
 
       - name: Scan for copyleft licenses
         working-directory: src
         run: |
           set -euo pipefail
-          # Categories we refuse: GPL / LGPL / AGPL / OSL / EUPL / SSPL.
+          # Refused categories: GPL / LGPL / AGPL / OSL / EUPL / SSPL.
           # MPL alone is allowed; if it ever needs to be tightened, add it
           # to the regex and update CONTRIBUTING.md accordingly.
           uv run --no-sync pip-licenses --format=json > /tmp/licenses.json
@@ -83,15 +92,12 @@ jobs:
           PY
 
   third-party-licenses:
-    name: Refresh THIRD_PARTY_LICENSES.md
+    name: THIRD_PARTY_LICENSES.md is current
     needs: copyleft-check
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -99,7 +105,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install uv
-        run: pip install uv
+        run: pip install "uv==${UV_VERSION}"
 
       - name: Install src dependencies into a venv
         working-directory: src
@@ -107,92 +113,14 @@ jobs:
 
       - name: Install pip-licenses
         working-directory: src
-        run: uv pip install pip-licenses
+        run: uv pip install "pip-licenses==${PIP_LICENSES_VERSION}"
 
-      - name: Generate THIRD_PARTY_LICENSES.md
-        working-directory: src
+      - name: Compare with the generated list
         run: |
           set -euo pipefail
-          {
-            cat <<'HEADER'
-          # Third-party licenses
-
-          This file is generated automatically by
-          [`.github/workflows/license-check.yml`](.github/workflows/license-check.yml)
-          on every push to `main`. Do not edit it by hand — the next CI run
-          will overwrite manual changes.
-
-          The list below covers the runtime Python dependencies bundled with
-          the `src/` server. Development-only dependencies and the demo
-          clients are excluded.
-
-          HEADER
-            uv run --no-sync pip-licenses \
-                --format=markdown \
-                --with-urls --with-authors
-          } > ../THIRD_PARTY_LICENSES.md.new
-
-      - name: Open a pull request if changed
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if diff -q THIRD_PARTY_LICENSES.md THIRD_PARTY_LICENSES.md.new >/dev/null 2>&1; then
-            echo "THIRD_PARTY_LICENSES.md unchanged."
-            rm THIRD_PARTY_LICENSES.md.new
-            exit 0
-          fi
-
-          mv THIRD_PARTY_LICENSES.md.new THIRD_PARTY_LICENSES.md
-          branch="chore/refresh-third-party-licenses"
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$branch"
-          git add THIRD_PARTY_LICENSES.md
-          git commit -m "chore(licenses): refresh THIRD_PARTY_LICENSES.md"
-
-          # `main` only takes changes through a pull request, so a direct push is
-          # rejected. The refresh goes to a branch of its own; --force replaces the
-          # commit of an earlier refresh that has not been merged yet.
-          git push --force origin "$branch"
-
-          if [[ -n "$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number')" ]]; then
-            echo "A refresh pull request is already open; its branch is up to date."
-            exit 0
-          fi
-
-          cat > "$RUNNER_TEMP/pr-body.md" <<'BODY'
-          ## Summary
-          Regenerates `THIRD_PARTY_LICENSES.md` from the locked runtime dependencies,
-          which have changed since the file was last refreshed.
-
-          ## Linked issues
-          _None._
-
-          ## Type of change
-          - [ ] Bug fix (`fix:`)
-          - [ ] New feature (`feat:`)
-          - [ ] Documentation (`docs:`)
-          - [x] Refactor / chore (`refactor:` / `chore:`)
-          - [ ] CI / build (`ci:` / `build:`)
-          - [ ] Breaking change
-
-          ## Test plan
-          - [x] Generated by the `License check` workflow after a push to `main`; the
-                copyleft scan of the same run passed
-          - [ ] The status checks do not start for a pull request opened with the
-                workflow token. Close and reopen it to run them, then squash-merge.
-
-          ## Checklist
-          - [x] Title follows [Conventional Commits](https://www.conventionalcommits.org/) (e.g. `feat: …`, `fix(scope): …`)
-          - [x] Documentation updated (README / docs / CHANGELOG) where applicable
-          - [x] No secrets, credentials, or `.env` files committed
-          - [x] Self-reviewed the diff
-          BODY
-
-          if ! gh pr create --base main --head "$branch" \
-              --title "chore(licenses): refresh THIRD_PARTY_LICENSES.md" \
-              --body-file "$RUNNER_TEMP/pr-body.md"; then
-            echo "::error::The branch $branch is pushed, but the pull request could not be opened. Enable 'Allow GitHub Actions to create and approve pull requests' under Settings > Actions > General, or open it by hand."
+          scripts/third-party-licenses.sh > "$RUNNER_TEMP/THIRD_PARTY_LICENSES.md"
+          if ! diff -u THIRD_PARTY_LICENSES.md "$RUNNER_TEMP/THIRD_PARTY_LICENSES.md"; then
+            echo "::error file=THIRD_PARTY_LICENSES.md::THIRD_PARTY_LICENSES.md differs from the locked runtime dependencies. Regenerate it with scripts/third-party-licenses.sh (commands in its header) and commit the result."
             exit 1
           fi
+          echo "THIRD_PARTY_LICENSES.md matches the locked runtime dependencies."
