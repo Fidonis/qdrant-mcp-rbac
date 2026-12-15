@@ -12,6 +12,11 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Notable changes are collected here until the next release is cut. -->
 
+### Security
+- The image raises `login.defs` and `passwd` to exactly 1:4.17.5-0+deb13u1
+  (CVE-2026-135901, CVE-2026-150246). Debian replaced the version pinned
+  before in its archive, so the image could no longer be built.
+
 ### Changed
 - The license workflow is read-only and no longer pushes a refreshed
   `THIRD_PARTY_LICENSES.md` to a branch of its own after a push to `main`.
