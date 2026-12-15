@@ -74,12 +74,24 @@ def test_denied_groups_never_count() -> None:
 
 def test_user_claim_and_fields_are_configurable() -> None:
     ident = IdentityFilter(user_field="readers", group_field="teams", user_claim="email")
-    claims = OIDCClaims(sub="s", email="a@example.test", preferred_username="alice")
+    claims = OIDCClaims(sub="s", email="a@example.test", email_verified=True,
+                        preferred_username="alice")
     assert _dump(ident.build(claims)) == {"should": [_any("readers", ["a@example.test"])]}
 
 
+def test_an_unverified_email_is_no_identity() -> None:
+    ident = IdentityFilter(user_claim="email")
+    claims = OIDCClaims(sub="s", email="boss@example.test", preferred_username="mallory")
+    assert ident.build(claims) is DENY_ALL
+    assert _dump(ident.build(claims.model_copy(update={"groups": ["/team"]}))) == {
+        "should": [_any("acl_groups", ["/team"])]
+    }
+
+
 @pytest.mark.parametrize(
-    ("user_field", "group_field"), [("", "g"), ("u", ""), ("same", "same")]
+    ("user_field", "group_field"),
+    [("", "g"), ("u", ""), ("same", "same"), ("acl.users", "g"), ("u", "groups[]"),
+     ('"u"', "g"), ("u\n", "g")],
 )
 def test_invalid_fields_are_refused(user_field: str, group_field: str) -> None:
     with pytest.raises(ValueError):
@@ -102,6 +114,8 @@ def test_collections_match_names_and_globs() -> None:
         {"should": [{"must_not": [{"key": "acl_groups[]", "match": {"any": ["/x"]}}]}]},
         {"must": [{"nested": {"key": "acl_users.inner", "filter": {"must": []}}}]},
         {"must": [{"is_empty": {"key": "acl_groups"}}]},
+        {"must": [{"key": '"acl_users"', "match": {"value": "bob"}}]},
+        {"must": [{"key": '"acl_groups"[]', "match": {"value": "/x"}}]},
         {"min_should": {"conditions": [{"key": "acl_users", "match": {"value": "x"}}],
                         "min_count": 1}},
     ],
@@ -312,6 +326,30 @@ async def test_writes_need_global_manage(
         result = await mcp.call(tool, {"collection": "nc-team", **arguments})
     assert error_text(result).startswith("forbidden")
     assert not qdrant.called("upsert") and not qdrant.called("delete")
+
+
+@pytest.mark.parametrize(("settings", "policy"), [
+    (SETTINGS, None), ({}, DocPolicy(default="allow", identity_filter="v1")),
+])
+async def test_the_rights_answers_agree_with_the_refused_writes(
+    mcp_client: Any, settings: dict[str, Any], policy: Any
+) -> None:
+    grants = {"team": [
+        CollectionAccess(collection="nc-team", access="rw", doc_policy=policy),
+        CollectionAccess(collection="plain", access="rw"),
+    ]}
+    resources = [{"type": "collection", "id": name} for name in ("nc-team", "plain")]
+    async with mcp_client(["team"], grants, ["nc-team", "plain"], user="alice",
+                          settings=settings) as (mcp, _):
+        scopes = structured(await mcp.call("describe_access", {}))["scopes"]
+        allowed = {
+            right: [row["allowed"] for row in structured(await mcp.call(
+                "check_access", {"resources": resources, "right": right}))["results"]]
+            for right in ("read", "write", "delete")
+        }
+    assert [(s["ids_or_pattern"], s["rights"]) for s in scopes] == [
+        (["plain"], ["read", "write", "delete"]), (["nc-team"], ["read"])]
+    assert allowed == {"read": [True, True], "write": [False, True], "delete": [False, True]}
 
 
 async def test_global_manage_is_not_filtered(mcp_client: Any) -> None:

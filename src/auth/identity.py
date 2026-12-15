@@ -24,7 +24,7 @@ from typing import Any, Literal
 
 from qdrant_client.models import Condition, FieldCondition, Filter, MatchAny
 
-from config import Settings, split_list
+from config import IDENTITY_FIELD_PATTERN, Settings, split_list
 
 from .doc_filter import DENY_ALL, DocFilter
 from .models import OIDCClaims
@@ -34,8 +34,12 @@ UserClaim = Literal["preferred_username", "sub", "email"]
 IDENTITY_MARKER = "v1"
 
 # Splits a Qdrant payload key into its top-level field: `acl_users[]`,
-# `acl_users.x` and `acl_users` all address `acl_users`.
+# `acl_users.x` and `acl_users` all address `acl_users`. Qdrant also accepts a
+# quoted segment (`"acl_users"[]`), so quotes are dropped before the split.
 _KEY_HEAD = re.compile(r"[.\[]")
+# A field outside this shape would be a path, which neither the guard on
+# caller filters nor the redaction of results covers.
+_PLAIN_FIELD = re.compile(IDENTITY_FIELD_PATTERN)
 
 
 @dataclass(frozen=True)
@@ -49,8 +53,8 @@ class IdentityFilter:
     group_denylist: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if not self.user_field or not self.group_field:
-            raise ValueError("the identity fields must not be empty")
+        if not all(_PLAIN_FIELD.fullmatch(field) for field in (self.user_field, self.group_field)):
+            raise ValueError("the identity fields must be plain top-level payload fields")
         if self.user_field == self.group_field:
             raise ValueError("the user field and the group field must differ")
 
@@ -72,6 +76,10 @@ class IdentityFilter:
         ]
 
     def user_of(self, claims: OIDCClaims) -> str | None:
+        # Many identity providers let a person change the own e-mail address, so
+        # an unverified one proves nothing about who is calling.
+        if self.user_claim == "email" and not claims.email_verified:
+            return None
         value = getattr(claims, self.user_claim)
         return value if isinstance(value, str) and value else None
 
@@ -104,7 +112,7 @@ class IdentityFilter:
         """
         found: set[str] = set()
         for key in _filter_keys(user_filter):
-            head = _KEY_HEAD.split(key, maxsplit=1)[0]
+            head = _KEY_HEAD.split(key.replace('"', ""), maxsplit=1)[0].strip()
             if head in self.fields:
                 found.add(head)
         return found

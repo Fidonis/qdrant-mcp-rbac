@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from functools import partial
 from typing import Annotated, Any, cast
 
 import httpx
@@ -480,7 +481,9 @@ def register_tools(
         Collection names and rights only, never points or payloads.
         """
         token = _require_qdrant_token()
-        return await access.describe_access(token, _existing_collections)
+        return await access.describe_access(
+            token, _existing_collections, partial(_identity_applies, token)
+        )
 
     async def check_access(
         resources: Annotated[
@@ -495,7 +498,9 @@ def register_tools(
         allowed.
         """
         token = _require_qdrant_token()
-        return await access.check_access(token, resources, right, _existing_collections)
+        return await access.check_access(
+            token, resources, right, _existing_collections, partial(_identity_applies, token)
+        )
 
     # --------------------- helpers (scoped to closure) --------------------
 

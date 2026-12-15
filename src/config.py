@@ -10,6 +10,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _SRC_DIR = Path(__file__).resolve().parent
 
+# The identity filter works on top-level payload fields, never on a path.
+IDENTITY_FIELD_PATTERN = r"^[A-Za-z0-9_-]+$"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -80,14 +83,15 @@ class Settings(BaseSettings):
     # its grants carries the identity marker.
     rbac_identity_collections: str = ""
     # Payload field listing the persons that may read a point, and the token
-    # claim it is matched against.
-    rbac_identity_user_field: str = Field(default="acl_users", min_length=1)
+    # claim it is matched against. `email` counts only when the token says
+    # `email_verified`.
+    rbac_identity_user_field: str = Field(default="acl_users", pattern=IDENTITY_FIELD_PATTERN)
     rbac_identity_user_claim: Literal["preferred_username", "sub", "email"] = (
         "preferred_username"
     )
     # Payload field listing the groups that may read a point; matched against
     # the claim OIDC_GROUPS_CLAIM.
-    rbac_identity_group_field: str = Field(default="acl_groups", min_length=1)
+    rbac_identity_group_field: str = Field(default="acl_groups", pattern=IDENTITY_FIELD_PATTERN)
     # Comma-separated glob patterns of groups that never count, for example
     # technical groups of service accounts.
     rbac_identity_group_denylist: str = ""

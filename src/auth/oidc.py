@@ -256,6 +256,7 @@ def _extract_claims(
     return OIDCClaims(
         sub=sub,
         email=payload.get("email"),
+        email_verified=payload.get("email_verified") is True,
         preferred_username=payload.get("preferred_username"),
         realm_roles=realm_roles,
         client_roles=client_roles,

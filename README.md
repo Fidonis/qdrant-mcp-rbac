@@ -270,21 +270,29 @@ by a caller without global manage (`search_collection`,
 points where
 
 - `acl_users` contains the caller's `preferred_username`
-  (`RBAC_IDENTITY_USER_CLAIM`: `preferred_username`, `sub` or `email`), or
+  (`RBAC_IDENTITY_USER_CLAIM`: `preferred_username`, `sub` or `email`; an
+  `email` counts only when the token carries `email_verified: true`), or
 - `acl_groups` contains one of the caller's groups (claim `OIDC_GROUPS_CLAIM`),
   except groups matching `RBAC_IDENTITY_GROUP_DENYLIST` (glob patterns, for
   example `svc-*`).
+
+Names are compared exactly, upper and lower case included. Choose a claim that
+persons cannot change themselves at the identity provider. A collection is
+matched by the name used in the grant and in the call, so list a Qdrant alias
+as well if grants are made for it.
 
 The filter is added as a further `must` clause to the grant's `doc_policy` and to
 the caller's `query_filter`, so all three apply. It does not take part in the
 [multi-role merge](#multi-role-merge): a second grant without `doc_policy` does
 not lift it. A point listing neither field is visible to nobody, and a caller with
-neither a user value nor a group sees nothing; neither case reaches Qdrant.
+neither a user value nor a group sees nothing. `get_collection_info` still reports
+the figures of the whole collection.
 
 What else changes on an identity collection, for callers without global manage:
 
 - `upsert_points` and `delete_points` are refused: the rights of a point are
-  written by the ingest, which writes to Qdrant directly.
+  written by the ingest, which writes to Qdrant directly. `describe_access` and
+  `check_access` accordingly answer with `read` only.
 - A `query_filter` that addresses `acl_users` or `acl_groups` (at any depth) is
   refused with `invalid_input: query_filter`.
 - `acl_users` and `acl_groups` are removed from returned payloads.
@@ -301,8 +309,9 @@ marker has two effects:
 
 - This server applies the identity filter to a marked grant even when its
   collection is no longer listed in `RBAC_IDENTITY_COLLECTIONS`.
-- Releases 0.2.0 to 0.5.0 reject the unknown field and skip the whole grant, so
-  after a rollback the collection serves nothing instead of everything.
+- Releases 0.2.0 to 0.5.x reject the unknown field and skip the whole grant, so
+  after a rollback the collection serves nothing instead of everything. Releases
+  0.1.x know no `doc_policy` at all and would serve the collection unfiltered.
 
 Callers cannot set the marker themselves. Grants on an identity collection made
 before it was configured are filtered all the same, but a rollback would serve
@@ -569,6 +578,8 @@ The rights follow the access level of the person's grant on a collection:
   `revoke_access`). Without global manage there is no right on any `acl_grant`.
 
 A `doc_policy` narrows which points a read returns, not the right on the collection.
+On an [identity collection](#identity-filter-per-person-and-group), `rw` gives `read`
+only, since its write tools need global manage.
 
 ## Local development with docker-compose
 

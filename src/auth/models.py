@@ -21,6 +21,7 @@ class OIDCClaims(BaseModel):
 
     sub: str
     email: str | None = None
+    email_verified: bool = False
     preferred_username: str | None = None
     realm_roles: list[str] = Field(default_factory=list)
     client_roles: list[str] = Field(default_factory=list)

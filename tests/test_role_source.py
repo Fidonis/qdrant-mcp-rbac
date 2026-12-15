@@ -29,6 +29,20 @@ def _mixed_token(issuer: FakeIssuer, **extra: Any) -> str:
     )
 
 
+@pytest.mark.parametrize(("extra", "verified"), [
+    ({"email_verified": True}, True), ({"email_verified": False}, False),
+    ({"email_verified": "false"}, False), ({}, False),
+])
+async def test_email_counts_as_verified_only_when_the_token_says_so(
+    issuer: FakeIssuer, extra: dict[str, Any], verified: bool
+) -> None:
+    claims = await _validator(issuer).validate(
+        _mixed_token(issuer, email="a@example.test", **extra)
+    )
+    assert claims.email == "a@example.test"
+    assert claims.email_verified is verified
+
+
 # --- role source --------------------------------------------------------------
 
 
