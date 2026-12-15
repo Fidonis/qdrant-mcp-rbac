@@ -12,6 +12,15 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Notable changes are collected here until the next release is cut. -->
 
+### Changed
+- The license workflow is read-only and no longer pushes a refreshed
+  `THIRD_PARTY_LICENSES.md` to a branch of its own after a push to `main`.
+  It pins uv 0.13.6 and pip-licenses 5.5.5, fails a pull request whose
+  `THIRD_PARTY_LICENSES.md` differs from the list
+  `scripts/third-party-licenses.sh` generates, and also runs on pull requests
+  into `releases/**`. With pip-licenses unpinned, the authors of seven packages
+  had changed between two runs, so the check on `main` stayed red.
+
 ## [0.5.2] - 2026-12-12
 
 ### Security
