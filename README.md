@@ -546,7 +546,7 @@ If you are building a similar self-hosted stack and want to talk shop, drop by a
 
 ## License
 
-`qdrant-mcp-rbac` is released under the [MIT license](LICENSE) — *Copyright (c) 2026 Fidonis GmbH (in Gründung) and contributors.*
+`qdrant-mcp-rbac` is released under the [MIT license](LICENSE) — *Copyright (c) 2026 Fidonis GmbH and contributors.*
 
 - See [`TRADEMARK.md`](TRADEMARK.md) for the trademark notice covering the name "Fidonis" and the project name `qdrant-mcp-rbac`.
 - See [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) for the licenses of the third-party Python dependencies bundled with this project.
