@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Annotated, Any, cast
@@ -54,6 +55,8 @@ logger = logging.getLogger(__name__)
 _EMBEDDING_HTTP_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
 # Shape of a data class name taken from the metadata entry (hook seam below).
 _CLASS_NAME = re.compile(r"[a-z][a-z_]{0,63}")
+# How long it is remembered whether a collection has the sparse vector.
+_HYBRID_TTL_SECONDS = 60.0
 
 
 def register_tools(
@@ -75,6 +78,12 @@ def register_tools(
     identity = identity_filter_from_settings(settings)
     # Collections whose rights fields are known to be indexed in this process.
     identity_indexed: set[str] = set()
+    hybrid_on = settings.search_hybrid
+    text_field = settings.search_text_field
+    # collection -> (has the sparse vector, monotonic time of the check)
+    hybrid_seen: dict[str, tuple[bool, float]] = {}
+    # Collections whose full-text index is known to exist in this process.
+    text_indexed: set[str] = set()
 
     # -------------------------- data tools --------------------------
 
@@ -139,46 +148,74 @@ def register_tools(
 
         The query is embedded via the server's configured OpenAI-compatible
         embeddings endpoint using the model that was used to vectorize this
-        collection (looked up in the meta collection). Requires read access.
+        collection (looked up in the meta collection). In a collection that
+        also holds keyword (BM25) vectors both rankings are fused, so exact
+        terms such as article numbers or names are found as well. Hits carry
+        ``page_start``/``page_end`` when the ingest recorded the pages.
+        Requires read access.
         """
         if not query.strip():
             raise ToolError("query must be a non-empty string")
-        token = _require_access(collection, "r")
+        token = await _require_read(collection, "search_collection_by_text")
+        data_class = await _guard_class(collection, "search_collection_by_text")
 
-        meta = await _fetch_collection_meta(collection)
-        model_name = meta.get("embedding_model")
-        if not isinstance(model_name, str) or not model_name:
-            raise ToolError(
-                f"collection '{collection}' has no embedding_model recorded in "
-                f"'{meta_collection}' — re-run bootstrap to populate it"
+        async def run() -> tuple[dict[str, Any], int]:
+            vector = await _query_vector(collection, query, data_class)
+            effective_filter, deny_all, redact = await _read_filter(
+                token, collection, query_filter
             )
+            if deny_all:
+                return {**_fenced([]), "count": 0}, 0
+            hits = await _text_hits(token, collection, query, vector, limit, effective_filter)
+            results = retrieval.shape_hits(_redacted(hits, redact), with_payload=with_payload)
+            return {**_fenced(results), "count": len(results)}, len(results)
 
-        vector = await _embed_text(query, model=model_name)
-        expected_dim = meta.get("vector_dimension")
-        if isinstance(expected_dim, int) and expected_dim != len(vector):
-            raise ToolError(
-                f"embedding endpoint returned a vector of size {len(vector)} but "
-                f"collection '{collection}' was indexed with size {expected_dim}; "
-                f"check that EMBEDDING_API_URL serves model '{model_name}'"
+        return await _audited_read("search_collection_by_text", collection, data_class, run)
+
+    async def search_collection_by_keyword(
+        collection: str,
+        query: str,
+        limit: int = 10,
+        offset: str | int | None = None,
+        query_filter: dict[str, Any] | None = None,
+        with_payload: bool = True,
+    ) -> dict[str, Any]:
+        """Find the chunks whose text contains the words of ``query`` exactly.
+
+        Use it for article numbers, codes, names and other exact terms. With
+        the collection's full-text index every word of ``query`` must occur in
+        the chunk text, in any order; without that index ``query`` must occur
+        as written. Hits are not ranked; page through them with the returned
+        ``next_offset`` (``null`` on the last page). Requires read access.
+        """
+        if not query.strip():
+            raise ToolError("query must be a non-empty string")
+        token = await _require_read(collection, "search_collection_by_keyword")
+        data_class = await _guard_class(collection, "search_collection_by_keyword")
+
+        async def run() -> tuple[dict[str, Any], int]:
+            effective_filter, deny_all, redact = await _read_filter(
+                token, collection, query_filter
             )
+            if deny_all:
+                return {**_fenced([]), "count": 0, "next_offset": None}, 0
+            if token.has_global_manage:
+                await _ensure_text_index(token, collection)
+            async with qdrant_client(qdrant_url, token.token) as client:
+                hits, next_offset = await retrieval.keyword(
+                    client,
+                    collection=collection,
+                    text=query,
+                    text_field=text_field,
+                    limit=limit,
+                    offset=offset,
+                    query_filter=effective_filter,
+                )
+            results = retrieval.shape_hits(_redacted(hits, redact), with_payload=with_payload)
+            answer = {**_fenced(results), "count": len(results), "next_offset": next_offset}
+            return answer, len(results)
 
-        effective_filter, deny_all, redact = await _read_filter(
-            token, collection, query_filter
-        )
-        if deny_all:
-            return {"results": [], "count": 0}
-
-        async with qdrant_client(qdrant_url, token.token) as client:
-            results = await qcoll.search(
-                client,
-                collection=collection,
-                vector=vector,
-                limit=limit,
-                query_filter=effective_filter,
-                with_payload=True,
-            )
-        results = retrieval.shape_hits(_redacted(results, redact), with_payload=with_payload)
-        return {"results": results, "count": len(results)}
+        return await _audited_read("search_collection_by_keyword", collection, data_class, run)
 
     async def scroll_collection(
         collection: str,
@@ -625,6 +662,105 @@ def register_tools(
 
     # --------------------- helpers (scoped to closure) --------------------
 
+    def _embedding_of(collection: str, meta: dict[str, Any]) -> tuple[str, int | None]:
+        """The embedding model and vector size recorded for ``collection``."""
+        model_name = meta.get("embedding_model")
+        if not isinstance(model_name, str) or not model_name:
+            raise ToolError(
+                f"collection '{collection}' has no embedding_model recorded in "
+                f"'{meta_collection}' — re-run bootstrap to populate it"
+            )
+        dimension = meta.get("vector_dimension")
+        return model_name, dimension if isinstance(dimension, int) else None
+
+    def _check_dimension(
+        collection: str, model_name: str, expected: int | None, vector: list[float]
+    ) -> None:
+        if expected is not None and expected != len(vector):
+            raise ToolError(
+                f"embedding endpoint returned a vector of size {len(vector)} but "
+                f"collection '{collection}' was indexed with size {expected}; "
+                f"check that EMBEDDING_API_URL serves model '{model_name}'"
+            )
+
+    async def _query_vector(collection: str, query: str, data_class: str) -> list[float]:
+        """``query`` embedded with the model ``collection`` was indexed with."""
+        meta = await _fetch_collection_meta(collection)
+        model_name, dimension = _embedding_of(collection, meta)
+        vector = await _embed_text(query, model=model_name, data_class=data_class)
+        _check_dimension(collection, model_name, dimension, vector)
+        return vector
+
+    async def _is_hybrid(collection: str) -> bool:
+        """Whether ``collection`` holds the sparse vector, remembered for a minute."""
+        if not hybrid_on:
+            return False
+        seen = hybrid_seen.get(collection)
+        now = time.monotonic()
+        if seen is not None and now - seen[1] < _HYBRID_TTL_SECONDS:
+            return seen[0]
+        try:
+            async with qdrant_client(qdrant_url, service_token_factory()) as client:
+                hybrid = await retrieval.has_sparse_vector(client, collection)
+        except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+            # The dense search alone is still correct; the next call checks again.
+            logger.info(
+                "Could not read the vectors of collection '%s': %s",
+                collection,
+                exc.__class__.__name__,
+            )
+            return False
+        hybrid_seen[collection] = (hybrid, now)
+        return hybrid
+
+    async def _text_hits(
+        token: QdrantToken,
+        collection: str,
+        query: str,
+        vector: list[float],
+        limit: int,
+        effective_filter: dict[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        """Dense or hybrid hits of ``collection``, with payload."""
+        hybrid = await _is_hybrid(collection)
+        async with qdrant_client(qdrant_url, token.token) as client:
+            return await retrieval.query_text(
+                client,
+                collection=collection,
+                vector=vector,
+                text=query,
+                hybrid=hybrid,
+                limit=limit,
+                query_filter=effective_filter,
+            )
+
+    async def _ensure_text_index(token: QdrantToken, collection: str) -> None:
+        """Create the full-text index on the text field; global manage only.
+
+        Only a caller with global manage gets here, and the index is made with
+        that caller's own token: a read by anyone else never changes the
+        collection's indexes.
+        """
+        if collection in text_indexed:
+            return
+        try:
+            async with qdrant_client(qdrant_url, token.token) as client:
+                created = await retrieval.ensure_text_index(client, collection, text_field)
+        except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+            # The match works without the index, as a substring match.
+            logger.warning(
+                "Could not create the full-text index of collection '%s': %s",
+                collection,
+                exc.__class__.__name__,
+            )
+            return
+        if created:
+            claims = _require_claims()
+            logger.warning(
+                "INDEX.text sub=%s collection=%s field=%s", claims.sub, collection, text_field
+            )
+        text_indexed.add(collection)
+
     def _identity_applies(token: QdrantToken, collection: str) -> bool:
         """True when reads of ``collection`` by this caller are identity-filtered."""
         if token.has_global_manage:
@@ -748,9 +884,9 @@ def register_tools(
             )
         return meta
 
-    async def _embed_text(query: str, *, model: str) -> list[float]:
+    async def _embed_text(query: str, *, model: str, data_class: str) -> list[float]:
         """POST to the OpenAI-compatible embeddings endpoint."""
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", retrieval.CLASS_HEADER: data_class}
         if embedding_api_key:
             headers["Authorization"] = f"Bearer {embedding_api_key}"
         payload = {"model": model, "input": query}
@@ -790,6 +926,7 @@ def register_tools(
         search_collection_by_text,
         scroll_collection,
         list_documents,
+        search_collection_by_keyword,
         read_document,
         upsert_points,
         delete_points,

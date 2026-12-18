@@ -63,6 +63,12 @@ class Settings(BaseSettings):
     embedding_api_key: str = ""
     embedding_meta_collection: str = "_collection_meta"
 
+    # Search (mcp_app/retrieval.py). Collections with the sparse vector
+    # `text-sparse` are searched hybrid (dense and BM25 fused) unless this is
+    # off. The text field is what the keyword search matches.
+    search_hybrid: bool = True
+    search_text_field: str = Field(default="text", pattern=IDENTITY_FIELD_PATTERN)
+
     # RBAC
     # Break-glass admin role that bypasses the ACL lookup. Members of this OIDC
     # role always receive a global-manage Qdrant JWT and can therefore bootstrap

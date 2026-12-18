@@ -1,4 +1,5 @@
-"""Retrieval beyond a single vector query: documents in order and page citations.
+"""Retrieval beyond a single vector query: hybrid and keyword search, documents
+in order and page citations.
 
 The functions here run on a Qdrant client the tool has already scoped to the
 caller and take the rights filter the tool built (document policy, identity
@@ -10,15 +11,42 @@ Payload contract of the ingest (fields this module reads when present):
 * ``source``: the document a chunk belongs to;
 * ``chunk_index``: position of the chunk in its document, from 0;
 * ``page_start`` / ``page_end``: first and last page of the chunk, counted from
-  1, both inclusive, for paged formats such as PDF.
+  1, both inclusive, for paged formats such as PDF;
+* ``text``: the text of the chunk (``SEARCH_TEXT_FIELD``), matched by the
+  keyword search.
+
+Hybrid collections: next to the unnamed dense vector the ingest writes the
+named sparse vector ``text-sparse`` (``SPARSE_VECTOR``), created with
+``SparseVectorParams(modifier=Modifier.IDF)`` and filled with
+``Document(text=<chunk text>, model="qdrant/bm25")``, which Qdrant (1.15.2 or
+later) turns into BM25 term weights itself with its default options; the IDF
+part is computed by Qdrant at query time. The query side sends the query text
+the same way, so both sides tokenise identically. A collection with that sparse
+vector is searched with both rankings fused by reciprocal rank fusion; any
+other collection by the dense vector alone.
 """
 from __future__ import annotations
 
 from typing import Any, cast
 
 from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import Filter
+from qdrant_client.models import (
+    Document,
+    Filter,
+    Fusion,
+    FusionQuery,
+    PayloadSchemaType,
+    Prefetch,
+    TextIndexParams,
+    TextIndexType,
+    TokenizerType,
+    VectorParams,
+)
 
+SPARSE_VECTOR = "text-sparse"
+SPARSE_MODEL = "qdrant/bm25"
+# Header naming the data class of the collection a request carries content of.
+CLASS_HEADER = "x-papaia-data-class"
 SOURCE_FIELD = "source"
 CHUNK_INDEX_FIELD = "chunk_index"
 PAGE_FIELDS = ("page_start", "page_end")
@@ -52,6 +80,117 @@ def shape_hits(hits: list[dict[str, Any]], *, with_payload: bool) -> list[dict[s
 
 def _and(*parts: dict[str, Any] | None) -> dict[str, Any]:
     return {"must": [part for part in parts if part]}
+
+
+def _hits(points: Any) -> list[dict[str, Any]]:
+    return [
+        {"id": p.id, "score": p.score, "payload": p.payload, "version": p.version}
+        for p in points
+    ]
+
+
+async def has_sparse_vector(client: AsyncQdrantClient, collection: str) -> bool:
+    """True when ``collection`` has an unnamed dense vector and ``text-sparse``."""
+    info = await client.get_collection(collection_name=collection)
+    params = getattr(getattr(info, "config", None), "params", None)
+    sparse = getattr(params, "sparse_vectors", None) or {}
+    return SPARSE_VECTOR in sparse and isinstance(getattr(params, "vectors", None), VectorParams)
+
+
+def prefetch_depth(limit: int) -> int:
+    """Candidates each ranking contributes to the fusion."""
+    return min(max(2 * limit, 20), 1000)
+
+
+async def query_text(
+    client: AsyncQdrantClient,
+    *,
+    collection: str,
+    vector: list[float],
+    text: str,
+    hybrid: bool,
+    limit: int,
+    query_filter: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """The best ``limit`` points for a text query, with payload.
+
+    ``query_filter`` (the rights filter combined with the caller's) is set on
+    every prefetch as well as on the fused query, so neither ranking ever
+    contributes a point the caller may not read.
+    """
+    flt = Filter(**query_filter) if query_filter else None
+    if not hybrid:
+        response = await client.query_points(
+            collection_name=collection,
+            query=vector,
+            limit=limit,
+            query_filter=flt,
+            with_payload=True,
+        )
+        return _hits(response.points)
+    depth = prefetch_depth(limit)
+    response = await client.query_points(
+        collection_name=collection,
+        prefetch=[
+            Prefetch(query=vector, filter=flt, limit=depth),
+            Prefetch(
+                query=Document(text=text, model=SPARSE_MODEL),
+                using=SPARSE_VECTOR,
+                filter=flt,
+                limit=depth,
+            ),
+        ],
+        query=FusionQuery(fusion=Fusion.RRF),
+        query_filter=flt,
+        limit=limit,
+        with_payload=True,
+    )
+    return _hits(response.points)
+
+
+async def keyword(
+    client: AsyncQdrantClient,
+    *,
+    collection: str,
+    text: str,
+    text_field: str,
+    limit: int,
+    offset: str | int | None,
+    query_filter: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], str | int | None]:
+    """Points whose ``text_field`` matches ``text``, under ``query_filter``.
+
+    With a full-text index on the field every word of ``text`` must occur in
+    it; without one Qdrant matches ``text`` as an exact substring.
+    """
+    flt = _and({"key": text_field, "match": {"text": text}}, query_filter)
+    points, next_offset = await client.scroll(
+        collection_name=collection,
+        scroll_filter=Filter(**flt),
+        limit=limit,
+        offset=offset,
+        with_payload=True,
+        with_vectors=False,
+    )
+    hits = [{"id": p.id, "payload": p.payload} for p in points]
+    return hits, cast("str | int | None", next_offset)
+
+
+async def ensure_text_index(client: AsyncQdrantClient, collection: str, field: str) -> bool:
+    """Create the full-text index on ``field`` when it has none; True when created."""
+    info = await client.get_collection(collection_name=collection)
+    schema = (getattr(info, "payload_schema", None) or {}).get(field)
+    if getattr(schema, "data_type", None) == PayloadSchemaType.TEXT:
+        return False
+    await client.create_payload_index(
+        collection_name=collection,
+        field_name=field,
+        field_schema=TextIndexParams(
+            type=TextIndexType.TEXT, tokenizer=TokenizerType.WORD, lowercase=True
+        ),
+        wait=True,
+    )
+    return True
 
 
 def _document_filter(

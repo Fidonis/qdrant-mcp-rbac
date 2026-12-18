@@ -449,6 +449,8 @@ Important variables:
 | `EMBEDDING_API_URL` | OpenAI-compatible embeddings base URL (default `http://localhost:11434/v1`) |
 | `EMBEDDING_API_KEY` | Optional bearer token for the embeddings endpoint |
 | `EMBEDDING_META_COLLECTION` | Collection storing per-collection embedding metadata (default `_collection_meta`) |
+| `SEARCH_HYBRID` | Fuse dense and BM25 rankings in collections with the sparse vector `text-sparse` (default `true`) |
+| `SEARCH_TEXT_FIELD` | Payload field holding the chunk text, for keyword search and reranking (default `text`) |
 | `RBAC_ADMIN_ROLE` | OIDC role granting global manage (default `qdrant-admin`) |
 | `RBAC_ACL_COLLECTION` | Qdrant collection storing grants (default `_rbac_acl`) |
 | `RBAC_ACL_CACHE_TTL` | In-memory ACL cache TTL (default 60 s) |
@@ -522,13 +524,43 @@ counts as left out. The MCP tool annotations follow the declared effect (`read`,
 | `search_collection_by_text` | `r` on the target collection |
 | `scroll_collection` | `r` on the target collection |
 | `list_documents` | `r` on the target collection |
+| `search_collection_by_keyword` | `r` on the target collection |
 | `read_document` | `r` on the target collection |
 | `upsert_points` | `rw` on the target collection |
 | `delete_points` | `rw` on the target collection |
 
 `search_collection_by_text` accepts a natural-language query, embeds it via
 the configured OpenAI-compatible endpoint using the model recorded at
-bootstrap time, and runs the resulting vector search.
+bootstrap time, and runs the resulting vector search. The request to the
+embeddings endpoint carries the header `x-papaia-data-class` with the data class
+of the collection (`data_class` of its metadata entry, `internal` without one),
+so a gateway can route it accordingly.
+
+**Hybrid search.** A collection that holds the named sparse vector
+`text-sparse` next to its unnamed dense vector is searched with both rankings
+fused by reciprocal rank fusion (Qdrant query API: one prefetch per vector, the
+rights filter on each prefetch and on the fused query). Exact terms such as
+article numbers or names are found this way even where the dense vector misses
+them. Any other collection is searched by the dense vector alone, as before.
+`SEARCH_HYBRID=false` turns the fusion off. Contract for the ingest:
+
+| Item | Value |
+|---|---|
+| Dense vector | unnamed (default) vector, as before |
+| Sparse vector name | `text-sparse` |
+| Sparse vector config | `SparseVectorParams(modifier=Modifier.IDF)` (Qdrant computes the IDF part) |
+| Sparse vector content | `Document(text=<chunk text>, model="qdrant/bm25")` with Qdrant's default options; Qdrant 1.15.2 or later computes the BM25 weights on the server |
+| Query side | the query text as `Document(text=<query>, model="qdrant/bm25")`, so both sides tokenise alike |
+
+`search_collection_by_keyword` finds chunks whose payload field `text`
+(`SEARCH_TEXT_FIELD`) contains the query exactly, under the same rights
+filters as a search; hits are not ranked and are paged with `next_offset`. With
+a full-text index on the field every word of the query must occur in the text,
+in any order (word tokenizer, lower case); without one Qdrant matches the query
+as an exact substring. The index is never created on behalf of a reader: a
+caller with global manage creates it with their own token on their first
+keyword search of the collection (logged as `INDEX.text`), or the ingest
+creates it.
 
 `scroll_collection` lists raw **points** (chunks) without a query. It pages
 through the collection via the `next_offset` cursor it returns (`null` on the
