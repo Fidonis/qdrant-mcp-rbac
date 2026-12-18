@@ -27,7 +27,7 @@ other collection by the dense vector alone.
 
 Reranking (optional, ``RERANK_MODEL``): the text searches fetch N candidates
 (``RERANK_CANDIDATES``), send their text to the ``/rerank`` route of the gateway
-(the Cohere/Jina shape LiteLLM serves) and return the best ``limit`` in the
+(the request shape of the gateway, e.g. LiteLLM) and return the best ``limit`` in the
 reranker's order. A reranker that fails or answers something unusable leaves
 the order of the search as it is.
 """

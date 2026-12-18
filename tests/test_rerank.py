@@ -134,11 +134,13 @@ async def test_my_collections_rerank_once_per_data_class(
     async with mcp_client(["team"], grants, ["a", "b", "s"], settings=ON) as (mcp, qdrant):
         _candidates(qdrant, classes={"s": "confidential"})
         endpoints.install()
-        endpoints.scores = {"s3": 0.95, "b2": 0.9, "a0": 0.5}
+        endpoints.scores = {"s1": 0.95, "b0": 0.9, "a1": 0.5}
         answer = structured(await mcp.call("search_my_collections", {"query": "q", "limit": 3}))
-    assert [hit["id"] for hit in answer["results"]] == ["s3", "b2", "a0"]
+    assert [hit["id"] for hit in answer["results"]] == ["s1", "b0", "a1"]
     assert answer["reranked"] is True
     calls = endpoints.called("/rerank")
+    # N candidates of all collections together, not N per collection.
+    assert sum(len(b["documents"]) for _, b in calls) == ON["rerank_candidates"]
     by_class = {h["x-papaia-data-class"]: b["documents"] for h, b in calls}
     assert sorted(by_class) == ["confidential", "internal"]
     assert all(doc.startswith("s") for doc in by_class["confidential"])

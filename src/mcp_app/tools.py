@@ -807,14 +807,14 @@ def register_tools(
     ) -> list[dict[str, Any]] | None:
         """Rerank the candidates of several collections; ``None`` on any failure.
 
-        One request per data class, so no request carries text of a class
-        above the one it names; the scores of one reranker are comparable
-        across requests.
+        The N best candidates of all collections (by rank fusion) are
+        reranked, not N per collection. One request per data class, so no
+        request carries text of a class above the one it names; the scores of
+        one reranker are comparable across requests.
         """
         by_class: dict[str, list[dict[str, Any]]] = {}
-        for hits in rankings:
-            for hit in hits:
-                by_class.setdefault(hit["_class"], []).append(hit)
+        for hit in retrieval.fuse_ranked(rankings, reranker.candidates):
+            by_class.setdefault(hit["_class"], []).append(hit)
         reranked: list[dict[str, Any]] = []
         for data_class, hits in by_class.items():
             best = await reranker.rerank(query, hits, top_k=limit, data_class=data_class)
