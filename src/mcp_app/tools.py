@@ -4,11 +4,16 @@ Every tool is an operation of the catalog entry ``qdrant.collections``
 (:mod:`mcp_app.operations`): its input schema is the declared one and is
 checked before the tool runs. The standard operations ``describe_access`` and
 ``check_access`` answer with the caller's own rights (:mod:`mcp_app.access`).
+
+The read tools added in 0.7.0 call the hook points of the read path by the
+names release 0.6.0 gives them (``_require_read``, ``_guard_class``,
+``_audited_read``, ``_fenced``, ``_audit_hits``); see "hook points" below.
 """
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+import re
+from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Annotated, Any, cast
 
@@ -37,7 +42,7 @@ from qdrant import collections as qcoll
 from qdrant import meta as qmeta
 from qdrant.client import qdrant_client
 
-from . import access
+from . import access, retrieval
 from .middleware import STATE_CLAIMS, STATE_QDRANT_TOKEN
 from .operations import OPERATIONS, declared_tool
 
@@ -47,6 +52,8 @@ logger = logging.getLogger(__name__)
 # tolerate a cold start on a self-hosted model, but bounded so a hung
 # provider can't pin a tool call indefinitely.
 _EMBEDDING_HTTP_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
+# Shape of a data class name taken from the metadata entry (hook seam below).
+_CLASS_NAME = re.compile(r"[a-z][a-z_]{0,63}")
 
 
 def register_tools(
@@ -168,9 +175,9 @@ def register_tools(
                 vector=vector,
                 limit=limit,
                 query_filter=effective_filter,
-                with_payload=with_payload,
+                with_payload=True,
             )
-        results = _redacted(results, redact)
+        results = retrieval.shape_hits(_redacted(results, redact), with_payload=with_payload)
         return {"results": results, "count": len(results)}
 
     async def scroll_collection(
@@ -251,6 +258,58 @@ def register_tools(
                 )
         documents = [{"source": h["value"], "chunks": h["count"]} for h in hits]
         return {"documents": documents, "count": len(documents)}
+
+    async def read_document(
+        collection: str,
+        source: str,
+        offset: int = 0,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Read one document in order, a page of chunks per call.
+
+        ``source`` names the document as search hits and ``list_documents`` do.
+        Returns its chunks ``offset`` to ``offset + limit - 1`` (by
+        ``chunk_index``) with their payload, the number of readable chunks in
+        ``total_chunks`` and the offset of the next page in ``next_offset``
+        (``null`` after the last page). A chunk carries ``page_start`` and
+        ``page_end`` (pages counted from 1, inclusive) when the ingest recorded
+        them; cite them. The rights of a search apply: chunks your grant or
+        identity does not admit are left out, and a document without a
+        readable chunk is answered ``not_found``. Requires read access.
+        """
+        token = await _require_read(collection, "read_document")
+        data_class = await _guard_class(collection, "read_document")
+
+        async def run() -> tuple[dict[str, Any], int]:
+            effective_filter, deny_all, redact = await _read_filter(token, collection, None)
+            chunks: list[dict[str, Any]] = []
+            total = 0
+            next_offset: int | None = None
+            if not deny_all:
+                async with qdrant_client(qdrant_url, token.token) as client:
+                    chunks, total, next_offset = await retrieval.read_chunks(
+                        client,
+                        collection=collection,
+                        source=source,
+                        offset=offset,
+                        limit=limit,
+                        rights=effective_filter,
+                    )
+            if total == 0:
+                raise ToolError(
+                    f"not_found: no readable document of that source in collection "
+                    f"'{collection}'"
+                )
+            results = _redacted(chunks, redact)
+            answer = {
+                **_fenced(results),
+                "count": len(results),
+                "total_chunks": total,
+                "next_offset": next_offset,
+            }
+            return answer, len(results)
+
+        return await _audited_read("read_document", collection, data_class, run)
 
     async def upsert_points(
         collection: str,
@@ -502,6 +561,68 @@ def register_tools(
             token, resources, right, _existing_collections, partial(_identity_applies, token)
         )
 
+    # ---------------- hook points of the read path (seams) ----------------
+    # Release 0.6.0 refuses a collection above the route class of the request,
+    # fences retrieved text and writes a papaia.audit/1 row per read, through
+    # helpers of exactly these names and signatures. The tools added in 0.7.0
+    # call them already; until 0.6.0 is merged forward they pass through. The
+    # forward merge keeps the 0.6.0 definitions, drops these, and turns
+    # _audit_hits into one _audit(..., "read", "allowed", ...) row.
+
+    async def _require_read(collection: str, operation: str) -> QdrantToken:
+        """``r`` on ``collection``; 0.6.0 also records a refusal."""
+        return _require_access(collection, "r")
+
+    async def _read_meta(collection: str) -> dict[str, Any] | None:
+        """The meta entry of ``collection`` via a service token; ``None`` when absent."""
+        try:
+            async with qdrant_client(qdrant_url, service_token_factory()) as client:
+                return await qmeta.read_meta(
+                    client, meta_collection=meta_collection, collection_name=collection
+                )
+        except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+            logger.warning(
+                "Could not read the metadata of collection '%s': %s",
+                collection,
+                exc.__class__.__name__,
+            )
+            raise ToolError(
+                f"the data class of collection '{collection}' cannot be read; try again"
+            ) from None
+
+    async def _guard_class(collection: str, operation: str) -> str:
+        """The data class of ``collection``; 0.6.0 refuses it above the route class.
+
+        Here the class is only read, for the requests a read sends on
+        (``x-papaia-data-class``): ``internal`` without one, the highest class
+        for a value that is no class name.
+        """
+        value = ((await _read_meta(collection)) or {}).get("data_class")
+        if value is None:
+            return "internal"
+        if isinstance(value, str) and _CLASS_NAME.fullmatch(value):
+            return value
+        return "professional_secret"
+
+    async def _audited_read(
+        operation: str,
+        collection: str,
+        data_class: str,
+        run: Callable[[], Awaitable[tuple[dict[str, Any], int]]],
+    ) -> dict[str, Any]:
+        """Run a read; 0.6.0 writes its row (hit count, class) here."""
+        answer, _count = await run()
+        return answer
+
+    async def _audit_hits(
+        operation: str, collection: str, data_class: str, count: int
+    ) -> None:
+        """One row per collection a multi-collection read searched (0.6.0: ``_audit``)."""
+
+    def _fenced(results: list[dict[str, Any]]) -> dict[str, Any]:
+        """``{results}``; 0.6.0 fences every hit and names the marker in ``fence``."""
+        return {"results": results}
+
     # --------------------- helpers (scoped to closure) --------------------
 
     def _identity_applies(token: QdrantToken, collection: str) -> bool:
@@ -669,6 +790,7 @@ def register_tools(
         search_collection_by_text,
         scroll_collection,
         list_documents,
+        read_document,
         upsert_points,
         delete_points,
         list_acl,

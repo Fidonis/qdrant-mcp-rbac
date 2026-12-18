@@ -208,6 +208,45 @@
       }
     },
     {
+      "name": "read_document",
+      "version": 1,
+      "effect": "read",
+      "retry": "safe",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "collection",
+          "source"
+        ],
+        "properties": {
+          "collection": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object"
+      }
+    },
+    {
       "name": "upsert_points",
       "version": 1,
       "effect": "write",

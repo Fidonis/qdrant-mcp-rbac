@@ -32,6 +32,7 @@ qdrant-mcp-rbac/
 │   │   ├── operations.json # Declared operations of catalog entry qdrant.collections
 │   │   ├── operations.py   # Loads them; checks every call against its input schema
 │   │   ├── access.py       # describe_access / check_access: the caller's own rights
+│   │   ├── retrieval.py    # Paged documents, page citations, hybrid and keyword search, reranking
 │   │   ├── audit_ref.py    # Reversible object ids of audit rows (grants, collections)
 │   │   └── middleware.py   # ASGI auth middleware: validate token, derive JWT
 │   ├── qdrant/
@@ -204,6 +205,7 @@ uv run pytest -q
 | `tests/test_middleware.py` | Auth middleware: missing token, `/health`, a person without grants |
 | `tests/test_oidc_validator.py` | OIDC validation: signature, expiry, audience, issuer, key rotation, algorithm confusion |
 | `tests/test_operations.py` | Declared operations: `tools/list` against `operations.json`, annotations, unchanged parameters, `invalid_input` refusals, every tool answering |
+| `tests/test_read_document.py` | `read_document`: order, paging, refusal, rights in every filter; page citations on hits |
 | `tests/test_role_source.py` | `OIDC_ROLE_SOURCE`, `OIDC_ROLE_CLIENTS`, the groups claim, `m` grants only for `*` |
 | `tests/test_scroll.py` | Point scrolling with payload filters |
 

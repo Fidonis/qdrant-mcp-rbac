@@ -522,6 +522,7 @@ counts as left out. The MCP tool annotations follow the declared effect (`read`,
 | `search_collection_by_text` | `r` on the target collection |
 | `scroll_collection` | `r` on the target collection |
 | `list_documents` | `r` on the target collection |
+| `read_document` | `r` on the target collection |
 | `upsert_points` | `rw` on the target collection |
 | `delete_points` | `rw` on the target collection |
 
@@ -541,12 +542,25 @@ document spans many chunks. Faceting requires a keyword payload index on
 `source`; the bootstrap creates it, and the server also creates it on first use
 if it is missing, so no manual step is needed.
 
+`read_document` reads one document (its `source`) in order, `limit` chunks
+(default 20, at most 200) from `offset` (by `chunk_index`) per call. It answers
+with the chunks and their payload, `total_chunks` (readable chunks of the
+document) and `next_offset` (`null` after the last page). The rights of a search
+apply to every chunk; a document without a readable chunk is answered
+`not_found`, whether it does not exist or the caller may not see it. Chunks
+without `chunk_index` are not part of a paged read.
+
+**Page citations.** Where the ingest records the pages of a chunk in the payload
+fields `page_start` and `page_end` (counted from 1, both inclusive), the hits of the text searches
+and the chunks of `read_document` carry them on the top level of the hit as well,
+also when the payload is not requested.
+
 `upsert_points` and `delete_points` refuse to operate on system collections
 (`_rbac_acl`, `_collection_meta`) — use the admin tools or bootstrap instead — and,
 without global manage, on [identity collections](#identity-filter-per-person-and-group).
 
 The declared limits: collection names and roles 1 to 255 characters, `limit` 1 to
-1000 (`list_documents`: 1 to 10000), a `vector` of 1 to 65536 numbers, a `query`
+1000 (`list_documents`: 1 to 10000, `read_document`: 1 to 200), a `vector` of 1 to 65536 numbers, a `query`
 of 1 to 8000 characters, 1 to 10000 `points` or `point_ids` per call, point ids
 as a string of at most 64 characters or an integer from 0. Numbers and booleans
 must be sent as such, not as strings.
