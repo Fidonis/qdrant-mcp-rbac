@@ -29,6 +29,7 @@ qdrant-mcp-rbac/
 │   ├── mcp_app/
 │   │   ├── server.py       # FastMCP instance; Starlette app assembly
 │   │   ├── tools.py        # MCP tool definitions (data tools + admin tools)
+│   │   ├── documents.py    # Text embedded on the server: point ids, batches, class header
 │   │   ├── operations.json # Declared operations of catalog entry qdrant.collections
 │   │   ├── operations.py   # Loads them; checks every call against its input schema
 │   │   ├── access.py       # describe_access / check_access: the caller's own rights
@@ -41,6 +42,7 @@ qdrant-mcp-rbac/
 ├── tests/                  # pytest suite (sibling to src/)
 │   ├── conftest.py         # The whole app over MCP, with a fake Qdrant
 │   ├── fakes/oidc.py       # In-process OIDC issuer: RSA keypair, JWKS, token minting
+│   ├── fakes/embeddings.py # Bag-of-words embeddings endpoint for the documents module
 │   ├── test_access.py      # describe_access / check_access
 │   ├── test_doc_filter.py  # Unit tests for document-level filter building
 │   ├── test_facet.py       # Faceting (document inventory) tests
@@ -203,6 +205,7 @@ uv run pytest -q
 | `tests/test_operations.py` | Declared operations: `tools/list` against `operations.json`, annotations, unchanged parameters, `invalid_input` refusals, every tool answering |
 | `tests/test_role_source.py` | `OIDC_ROLE_SOURCE`, `OIDC_ROLE_CLIENTS`, the groups claim, `m` grants only for `*` |
 | `tests/test_scroll.py` | Point scrolling with payload filters |
+| `tests/test_upsert_documents.py` | `upsert_documents`: embedding with the collection's model and class header, batches, refusals before anything is embedded |
 
 `tests/conftest.py` drives the whole app over MCP (JSON-RPC over HTTP) with the
 OIDC validation, the ACL mapping and Qdrant replaced by fixed answers.

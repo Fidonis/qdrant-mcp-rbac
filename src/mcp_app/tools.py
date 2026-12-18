@@ -8,7 +8,7 @@ checked before the tool runs. The standard operations ``describe_access`` and
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Annotated, Any, cast
 
@@ -38,6 +38,7 @@ from qdrant import meta as qmeta
 from qdrant.client import qdrant_client
 
 from . import access
+from . import documents as docs
 from .middleware import STATE_CLAIMS, STATE_QDRANT_TOKEN
 from .operations import OPERATIONS, declared_tool
 
@@ -295,6 +296,60 @@ def register_tools(
                 client, collection=collection, point_ids=point_ids
             )
 
+    async def upsert_documents(
+        collection: str,
+        documents: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Insert or update documents given as text; the server embeds them.
+
+        Each document is ``{id, text, payload?}`` and becomes one point with
+        that id (an unsigned integer or a UUID). The text is embedded with the
+        model recorded for the collection and stored in the payload field
+        ``text``; ``payload`` is stored next to it. Requires read-write access.
+        The rights fields of the identity filter may only be set with global
+        manage, and on an identity collection only global manage writes.
+        """
+        operation = "upsert_documents"
+        if collection in system_collections:
+            raise ToolError(
+                f"the system collection '{collection}' must not be modified "
+                "through this tool"
+            )
+        token = await _require_write(collection, operation)
+        _refuse_identity_write(token, collection)
+        structs_input = _document_points(token, collection, documents)
+        meta = await _fetch_collection_meta(collection)
+        model_name = meta.get("embedding_model")
+        if not isinstance(model_name, str) or not model_name:
+            raise ToolError(
+                f"collection '{collection}' has no embedding_model recorded in "
+                f"'{meta_collection}' — re-run bootstrap to populate it"
+            )
+        data_class = docs.class_of(meta)
+        vectors = await docs.embed_texts(
+            [text for _, text, _ in structs_input],
+            url=embedding_api_url,
+            api_key=embedding_api_key,
+            model=model_name,
+            data_class=data_class,
+        )
+        expected_dim = meta.get("vector_dimension")
+        if isinstance(expected_dim, int) and any(len(v) != expected_dim for v in vectors):
+            raise ToolError(
+                f"embedding endpoint returned vectors of another size than the "
+                f"{expected_dim} of collection '{collection}'; check that "
+                f"EMBEDDING_API_URL serves model '{model_name}'"
+            )
+        structs = [
+            PointStruct(id=pid, vector=vector, payload={**payload, docs.TEXT_FIELD: text})
+            for (pid, text, payload), vector in zip(structs_input, vectors, strict=True)
+        ]
+        async with qdrant_client(qdrant_url, token.token) as client:
+            answer = await qcoll.upsert(client, collection=collection, points=structs)
+        await _audit(operation, "write", "allowed", ref=_collection_ref(collection),
+                     data_class=data_class, count=len(structs))  # fmt: skip
+        return {**answer, "count": len(structs), "data_class": data_class}
+
     # --------------------------- ACL tools --------------------------
 
     async def list_acl(role: str | None = None) -> dict[str, Any]:
@@ -502,7 +557,117 @@ def register_tools(
             token, resources, right, _existing_collections, partial(_identity_applies, token)
         )
 
+    # ---------------- hook points of the read path (seams) ----------------
+    # Release 0.6.0 refuses a collection above the route class of the request,
+    # fences retrieved text and writes a papaia.audit/1 row per read and per
+    # change, through helpers of exactly these names and signatures. Until
+    # 0.6.0 is merged forward they pass through. The forward merge keeps the
+    # 0.6.0 definitions and drops these; _collection_ref becomes
+    # object_ref("collection", ...).
+
+    async def _audit(
+        operation: str,
+        effect: str,
+        result: str,
+        *,
+        ref: dict[str, str] | None = None,
+        data_class: str | None = None,
+        count: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        """One papaia.audit/1 row (0.6.0); never a query, text or payload."""
+
+    def _collection_ref(collection: str) -> dict[str, str] | None:
+        """The audit object of a collection (0.6.0: ``object_ref``)."""
+        return {"type": "collection", "id": collection}
+
+    async def _read_meta(collection: str) -> dict[str, Any] | None:
+        """The meta entry of ``collection`` via a service token; ``None`` when absent."""
+        try:
+            async with qdrant_client(qdrant_url, service_token_factory()) as client:
+                return await qmeta.read_meta(
+                    client, meta_collection=meta_collection, collection_name=collection
+                )
+        except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+            logger.warning(
+                "Could not read the metadata of collection '%s': %s",
+                collection,
+                exc.__class__.__name__,
+            )
+            raise ToolError(
+                f"the data class of collection '{collection}' cannot be read; try again"
+            ) from None
+
+    async def _guard_class(collection: str, operation: str) -> str:
+        """The data class of ``collection``; 0.6.0 refuses it above the route class."""
+        return docs.class_of(await _read_meta(collection))
+
+    async def _audited_read(
+        operation: str,
+        collection: str,
+        data_class: str,
+        run: Callable[[], Awaitable[tuple[dict[str, Any], int]]],
+    ) -> dict[str, Any]:
+        """Run a read; 0.6.0 writes its row (hit count, class) here."""
+        answer, _count = await run()
+        return answer
+
+    def _fenced(results: list[dict[str, Any]]) -> dict[str, Any]:
+        """``{results}``; 0.6.0 fences every hit and names the marker in ``fence``."""
+        return {"results": results}
+
     # --------------------- helpers (scoped to closure) --------------------
+
+    async def _require_write(collection: str, operation: str) -> QdrantToken:
+        """``rw`` on ``collection``; a refusal leaves an audit row."""
+        try:
+            return _require_access(collection, "rw")
+        except ToolError:
+            await _audit(operation, "write", "denied", ref=_collection_ref(collection),
+                         error_code="forbidden")  # fmt: skip
+            raise
+
+    def _document_points(
+        token: QdrantToken, collection: str, documents: list[dict[str, Any]]
+    ) -> list[tuple[str | int, str, dict[str, Any]]]:
+        """``(point id, text, payload)`` per document, checked before anything is embedded."""
+        points: list[tuple[str | int, str, dict[str, Any]]] = []
+        for index, document in enumerate(documents):
+            where = f"invalid_input: documents.{index}"
+            try:
+                pid = docs.point_id(document["id"])
+            except (KeyError, TypeError, ValueError):
+                raise ToolError(f"{where}.id: an unsigned integer or a UUID") from None
+            text = document.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise ToolError(f"{where}.text: must be a non-empty string")
+            payload = dict(document.get("payload") or {})
+            if docs.TEXT_FIELD in payload:
+                raise ToolError(
+                    f"{where}.payload: '{docs.TEXT_FIELD}' is set by the server from text"
+                )
+            rights = sorted(identity.fields & set(payload))
+            if rights and not token.has_global_manage:
+                raise ToolError(
+                    f"{where}.payload: {', '.join(rights)} holds the rights of a point "
+                    "and is set with global manage only"
+                )
+            for field in rights:
+                value = payload[field]
+                if not isinstance(value, list) or not all(
+                    isinstance(v, str) and v for v in value
+                ):
+                    raise ToolError(f"{where}.payload.{field}: a list of non-empty strings")
+            if identity.configured_for(collection) and not any(
+                payload.get(field) for field in identity.fields
+            ):
+                # A point without rights fields is visible to nobody there.
+                raise ToolError(
+                    f"{where}.payload: a document of an identity collection needs "
+                    f"{' or '.join(sorted(identity.fields))}"
+                )
+            points.append((pid, text, payload))
+        return points
 
     def _identity_applies(token: QdrantToken, collection: str) -> bool:
         """True when reads of ``collection`` by this caller are identity-filtered."""
@@ -671,6 +836,7 @@ def register_tools(
         list_documents,
         upsert_points,
         delete_points,
+        upsert_documents,
         list_acl,
         grant_access,
         revoke_access,

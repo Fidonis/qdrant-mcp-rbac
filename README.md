@@ -515,6 +515,7 @@ counts as left out. The MCP tool annotations follow the declared effect (`read`,
 | `list_documents` | `r` on the target collection |
 | `upsert_points` | `rw` on the target collection |
 | `delete_points` | `rw` on the target collection |
+| `upsert_documents` | `rw` on the target collection |
 
 `search_collection_by_text` accepts a natural-language query, embeds it via
 the configured OpenAI-compatible endpoint using the model recorded at
@@ -535,6 +536,25 @@ if it is missing, so no manual step is needed.
 `upsert_points` and `delete_points` refuse to operate on system collections
 (`_rbac_acl`, `_collection_meta`) — use the admin tools or bootstrap instead — and,
 without global manage, on [identity collections](#identity-filter-per-person-and-group).
+
+`upsert_documents(collection, documents)` writes documents given as text, for
+writers without an embedding model of their own. Each document
+`{id, text, payload?}` becomes one point with that id (an integer from 0 or a
+UUID): the server embeds `text` with the model recorded for the collection in
+`_collection_meta` (batches of 32 inputs per request), checks the vector size
+recorded there, and stores the text in the payload field `text` next to
+`payload`. Every embedding request carries `x-papaia-data-class` with the
+collection's data class (`data_class` of its metadata entry, `internal`
+without one), so the model gateway can refuse a route that may not see it.
+The answer is `{status, operation_id, count, data_class}`. Before anything is
+embedded the server refuses: a caller without `rw`, system collections, an
+identity collection without global manage, an id that is no
+point id, an empty text, `text` inside `payload`, and the rights fields of the
+identity filter (`acl_users`, `acl_groups`) from a caller without global
+manage. With global manage the rights fields must be lists of strings, and on
+an identity collection every document needs one of them (a point without is
+visible to nobody). 1 to 100 documents per call, up to 100000 characters of
+text each; the endpoint error names the status only, never a text.
 
 The declared limits: collection names and roles 1 to 255 characters, `limit` 1 to
 1000 (`list_documents`: 1 to 10000), a `vector` of 1 to 65536 numbers, a `query`

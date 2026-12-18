@@ -40,6 +40,10 @@ TOOLS_04: dict[str, dict[str, bool]] = {
     "refresh_acl": {},
 }
 STANDARD = {"describe_access", "check_access"}
+# Tools added in 0.7.0 that take text and embed it on the server.
+TOOLS_TEXT: dict[str, dict[str, bool]] = {
+    "upsert_documents": {"collection": True, "documents": True},
+}
 
 
 @pytest.fixture
@@ -54,8 +58,8 @@ def test_declaration_names_every_tool_once() -> None:
     assert data["entry"] == "qdrant.collections"
     assert data["audience"] == "mcp-qdrant"
     names = [op["name"] for op in data["operations"]]
-    assert len(names) == len(set(names)) == 14
-    assert set(names) == set(TOOLS_04) | STANDARD
+    assert len(names) == len(set(names)) == 14 + len(TOOLS_TEXT)
+    assert set(names) == set(TOOLS_04) | STANDARD | set(TOOLS_TEXT)
 
 
 async def test_tools_list_reports_exactly_the_declared_operations(
@@ -83,7 +87,7 @@ async def test_annotations_follow_effect_and_retry(tools: dict[str, Any]) -> Non
 
 
 async def test_tools_of_04_keep_their_parameters(tools: dict[str, Any]) -> None:
-    for name, parameters in TOOLS_04.items():
+    for name, parameters in {**TOOLS_04, **TOOLS_TEXT}.items():
         schema = tools[name]["inputSchema"]
         assert set(schema.get("properties", {})) == set(parameters), name
         required = {p for p, needed in parameters.items() if needed}

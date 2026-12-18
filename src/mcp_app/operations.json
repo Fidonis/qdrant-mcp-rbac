@@ -304,6 +304,64 @@
       }
     },
     {
+      "name": "upsert_documents",
+      "version": 1,
+      "effect": "write",
+      "retry": "idempotent",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "collection",
+          "documents"
+        ],
+        "properties": {
+          "collection": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "documents": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "text"
+              ],
+              "properties": {
+                "id": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "maxLength": 64,
+                  "minimum": 0
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 100000
+                },
+                "payload": {
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object"
+      }
+    },
+    {
       "name": "list_acl",
       "version": 1,
       "effect": "read",
