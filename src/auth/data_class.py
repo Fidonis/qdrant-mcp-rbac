@@ -1,0 +1,75 @@
+"""Data class of a collection and route class of a request.
+
+Both are values of the one data class scale of the platform
+(``papaia_kit.data_classes``), from ``public`` up to ``professional_secret``.
+
+* The **collection class** is the field ``data_class`` of the collection's
+  entry in the metadata collection (``_collection_meta``). A collection without
+  the field, or without an entry, is ``internal``: collections written before
+  the field existed keep working as before. A value that is not on the scale
+  counts as the highest class, so a misspelt class never opens a collection.
+* The **route class** is the class of the model route the caller answers
+  through, sent by the platform in the header ``X-Papaia-Route-Class``. Without
+  the header the configured default applies (``RBAC_DEFAULT_ROUTE_CLASS``); a
+  value that is not on the scale counts as the lowest class. The configured
+  ceiling (``RBAC_MAX_ROUTE_CLASS``) caps whatever a caller claims.
+
+Content of a collection reaches a caller only while the collection class is at
+most the route class.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from papaia_kit import data_classes
+from papaia_kit.data_classes import UnknownDataClassError
+
+ROUTE_CLASS_HEADER = "X-Papaia-Route-Class"
+# Sent with every embedding request, so the model gateway can judge the call.
+EMBEDDING_CLASS_HEADER = "x-papaia-data-class"
+META_FIELD = "data_class"
+DEFAULT_COLLECTION_CLASS = "internal"
+# The error code of the kit for a class above the allowed one.
+CLASS_EXCEEDED = "class_exceeded"
+
+
+def is_class(value: object) -> bool:
+    """True when ``value`` is exactly the id of a class of the scale."""
+    try:
+        data_classes.parse(value)
+    except UnknownDataClassError:
+        return False
+    return True
+
+
+def class_ids() -> tuple[str, ...]:
+    """The ids of the scale, from the lowest to the highest class."""
+    return data_classes.ids()
+
+
+def collection_class(meta: Mapping[str, Any] | None) -> str:
+    """The class of a collection from its metadata entry (``None``: no entry)."""
+    if meta is None or META_FIELD not in meta or meta[META_FIELD] is None:
+        return DEFAULT_COLLECTION_CLASS
+    try:
+        return data_classes.parse(meta[META_FIELD]).id
+    except UnknownDataClassError:
+        return data_classes.highest().id
+
+
+def route_class(header: str | None, *, default: str, ceiling: str) -> str:
+    """The route class of a request: the header, else ``default``, at most ``ceiling``."""
+    if header is None or not header.strip():
+        claimed = default
+    else:
+        try:
+            claimed = data_classes.parse(header.strip()).id
+        except UnknownDataClassError:
+            claimed = data_classes.lowest().id
+    return ceiling if data_classes.exceeds(claimed, ceiling) else claimed
+
+
+def exceeds(value: str, limit: str) -> bool:
+    """True when class ``value`` is above class ``limit``."""
+    return data_classes.exceeds(value, limit)
