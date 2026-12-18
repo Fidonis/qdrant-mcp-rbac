@@ -30,6 +30,7 @@ from qdrant_client.models import (
 from qdrant.client import qdrant_client
 
 from .models import AclEntry, CollectionAccess
+from .personal import is_personal
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +169,13 @@ class AclResolver:
 
         mapping: dict[str, list[CollectionAccess]] = {}
         for entry in entries:
+            if entry.access != "m" and is_personal(entry.collection):
+                # grant_access refuses these; one written past it opens nothing
+                # and must not put the name into anyone's listing.
+                logger.warning(
+                    "ACL grant role=%s names a personal collection; skipped", entry.role
+                )
+                continue
             if entry.access == "m" and entry.collection != "*":
                 logger.warning(
                     "ACL grant role=%s access=m is stored for collection '%s' "

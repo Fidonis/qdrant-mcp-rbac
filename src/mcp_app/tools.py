@@ -32,12 +32,13 @@ from auth.models import (
     QdrantToken,
     access_satisfies,
 )
+from auth.personal import is_personal
 from config import Settings
 from qdrant import collections as qcoll
 from qdrant import meta as qmeta
 from qdrant.client import qdrant_client
 
-from . import access
+from . import access, personal
 from . import documents as docs
 from .middleware import STATE_CLAIMS, STATE_QDRANT_TOKEN
 from .operations import OPERATIONS, declared_tool
@@ -440,6 +441,11 @@ def register_tools(
         carries the marker ``identity_filter`` (see ``auth/identity.py``).
         """
         token = _require_admin()
+        if is_personal(collection):
+            raise ToolError(
+                f"invalid_input: collection: '{collection}' is a personal collection; "
+                "no grant can name it"
+            )
         if access == "m" and collection != "*":
             # A manage grant is global whatever collection it names; storing
             # it under a collection name would suggest a narrower right.
@@ -825,6 +831,22 @@ def register_tools(
             raise ToolError("embedding endpoint returned an empty vector")
         return [float(x) for x in embedding]
 
+    personal_tools = personal.build_tools(
+        personal.Hooks(
+            settings=settings,
+            service_client=lambda: qdrant_client(qdrant_url, service_token_factory()),
+            claims=_require_claims,
+            require_admin=_require_admin,
+            audit=_audit,
+            collection_ref=_collection_ref,
+            guard_class=_guard_class,
+            audited_read=_audited_read,
+            fenced=_fenced,
+            acl_collection=acl_collection,
+            invalidate_acl=resolver.invalidate,
+        )
+    )
+
     # ------------------------- registration -------------------------
 
     tools: list[Callable[..., Any]] = [
@@ -837,6 +859,7 @@ def register_tools(
         upsert_points,
         delete_points,
         upsert_documents,
+        *personal_tools,
         list_acl,
         grant_access,
         revoke_access,
@@ -874,6 +897,15 @@ def _require_claims() -> OIDCClaims:
 
 def _require_access(collection: str, required: QdrantAccessLevel) -> QdrantToken:
     token = _require_qdrant_token()
+    if is_personal(collection):
+        # Before the global manage shortcut: no grant and no admin role opens
+        # a personal collection (auth/personal.py).
+        claims = _require_claims()
+        logger.warning("ACL.deny_personal sub=%s required=%s", claims.sub, required)
+        raise ToolError(
+            f"forbidden: '{collection}' is a personal collection; only its owner "
+            "reaches it, through the personal tools"
+        )
     if token.has_global_manage:
         return token
     rule = _find_rule(token.access_rules, collection)

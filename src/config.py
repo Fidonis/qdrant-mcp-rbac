@@ -96,6 +96,17 @@ class Settings(BaseSettings):
     # technical groups of service accounts.
     rbac_identity_group_denylist: str = ""
 
+    # Personal collections (auth/personal.py). The embedding model a person's
+    # collection is created with; empty: no personal collection is created
+    # (the other personal tools still answer). An existing collection keeps
+    # the model recorded in its metadata entry.
+    personal_embedding_model: str = ""
+    # Data class recorded for a new personal collection.
+    personal_data_class: str = Field(default="personal", pattern=r"^[a-z][a-z_]{0,63}$")
+    # Characters per piece of a personal document, and the overlap of pieces.
+    personal_chunk_size: int = Field(default=2000, ge=200, le=20000)
+    personal_chunk_overlap: int = Field(default=200, ge=0, le=10000)
+
 
 def split_list(value: str) -> list[str]:
     """Split a comma-separated setting into its non-empty, stripped items."""

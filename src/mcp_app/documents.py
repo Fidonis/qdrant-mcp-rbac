@@ -104,3 +104,42 @@ def _vectors(response: httpx.Response, expected: int) -> list[list[float]]:
     if len(vectors) != expected or any(not v for v in vectors):
         raise ToolError("embedding endpoint returned an unexpected payload")
     return vectors
+
+
+def chunk_text(text: str, *, size: int, overlap: int) -> list[tuple[int, str]]:
+    """``(start, chunk)`` pieces of ``text`` of at most ``size`` characters.
+
+    Pieces end at a paragraph, line or word break where one lies in the second
+    half of the window, overlap by about ``overlap`` characters and are cut
+    from ``text`` unchanged, so :func:`join_chunks` gives the text back exactly.
+    """
+    overlap = max(0, min(overlap, size // 2))
+    pieces: list[tuple[int, str]] = []
+    start, length = 0, len(text)
+    while start < length:
+        end = min(length, start + size)
+        if end < length:
+            for separator in ("\n\n", "\n", " "):
+                cut = text.rfind(separator, start + size // 2, end)
+                if cut != -1:
+                    end = cut + len(separator)
+                    break
+        pieces.append((start, text[start:end]))
+        if end >= length:
+            break
+        following = end - overlap
+        space = text.find(" ", following, end)
+        start = max(start + 1, space + 1 if space != -1 else following)
+    return pieces
+
+
+def join_chunks(pieces: list[tuple[int, str]]) -> str:
+    """The text the pieces of :func:`chunk_text` were cut from."""
+    parts: list[str] = []
+    covered = 0
+    for start, piece in sorted(pieces):
+        if start + len(piece) <= covered:
+            continue
+        parts.append(piece[max(0, covered - start) :])
+        covered = start + len(piece)
+    return "".join(parts)

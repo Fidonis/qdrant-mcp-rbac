@@ -319,6 +319,74 @@ them unfiltered; the server logs them when the ACL loads, and calling
 `grant_access` again for them adds the marker. Writers of the ACL collection
 other than this server must keep `doc_policy` as stored.
 
+### Personal collections
+
+Every person can keep documents that only they can read, in a personal
+collection named after the token subject: `personal-<SHA-256 of sub, hex>`.
+
+- **Created on first use.** The first `add_personal_document` creates the
+  collection with `PERSONAL_EMBEDDING_MODEL` (cosine distance, the size of the
+  first vectors), keyword indexes on `owner_sub` and `document_id`, an integer
+  index on `chunk_index`, and its `_collection_meta` entry with the data class
+  `PERSONAL_DATA_CLASS` (default `personal`). Without `PERSONAL_EMBEDDING_MODEL`
+  no collection is created; the reads then answer empty.
+- **Fixed identity filter.** Every point carries `owner_sub` (the subject), and
+  every query, scroll, count and delete of the personal tools filters on the
+  caller's `sub` as well. The tools take no collection name: it follows from
+  the validated token only. `owner_sub` is not returned.
+- **No grant opens it.** Every tool that names a collection refuses a personal
+  one for every caller, global manage and `RBAC_ADMIN_ROLE` included
+  (`forbidden: '<name>' is a personal collection; ...`), before Qdrant is
+  called. `grant_access` refuses one. `list_collections`, `describe_access` and
+  `check_access` leave them out. Names of this shape (`personal-` and 64
+  lowercase hex digits) are reserved; other names starting with `personal-`
+  are ordinary collections.
+- **Documents.** A text (a note, or a file converted to text by the client) is
+  cut into pieces of at most `PERSONAL_CHUNK_SIZE` characters (default 2000) at
+  paragraph, line or word breaks, overlapping by about
+  `PERSONAL_CHUNK_OVERLAP` (default 200), and embedded on the server with
+  `x-papaia-data-class` set to the collection's class. Each piece is a point
+  with `owner_sub`, `document_id`, `chunk_index`, `chunk_count`, `char_start`,
+  `text`, `title`, `metadata` and `added_at`; the export puts the text back
+  together exactly. Writing the same `document_id` again replaces the
+  document, including pieces of a longer earlier version.
+
+| Tool | Effect |
+|---|---|
+| `add_personal_document(text, document_id?, title?, metadata?)` | Add or replace one document; `{document_id, chunks, data_class}` |
+| `list_personal_documents(limit?, offset?)` | `{documents: [{document_id, title, metadata, chunks, added_at}], count, next_offset, data_class}` |
+| `search_personal_documents(query, limit?)` | `{results, count}`: pieces with `score` and `payload` (`document_id`, `title`, `text`, ...) |
+| `export_personal_documents(limit?, offset?)` | Like the listing, each document with its full `text` |
+| `delete_personal_document(document_id)` | Remove every point of the document; `{deleted, points}` |
+| `export_personal_data(subject, limit?, offset?)` | Global manage: the export of another person's collection, by `sub` |
+| `erase_personal_data(subject)` | Global manage: drop the person's collection and its metadata entry; `{erased, points}` |
+
+Limits: `text` up to 1000000 characters, `document_id` up to 255, `title` up
+to 500, `metadata` an object of up to 32 fields, `limit` up to 1000 for the
+listing, 100 for the search and the exports.
+
+**Rights of the person.** `export_personal_data` and `erase_personal_data` are
+the only way to another person's personal collection. They exist for requests
+of access and erasure (they take the subject, not a collection name), require
+global manage, and every call writes an audit row, refusals included. Erasure
+drops the whole collection and its `_collection_meta` entry (and any grant
+written past this server that names it) and is idempotent. Outside the
+server's reach remain Qdrant snapshots and backups, logs of the embedding
+endpoint and the audit rows themselves (which name the collection, never a
+text). Points of shared collections that name a person in `acl_users` are not
+touched: they come from the source system and the ingest writes them again;
+with global manage they can be found with `scroll_collection` and a filter on
+`acl_users`.
+
+These guarantees hold for everything that goes through this server: the
+personal tools filter on the owner, no other tool and no grant reaches a
+personal collection, and grants naming one that were written into the ACL
+collection directly are skipped when it loads. Whoever holds Qdrant's service
+API key reads Qdrant directly and is outside them; the `_collection_meta` entry
+shows that a collection exists (its name, model and class), never its content.
+The exports return the text as written, not fenced; the personal search is
+fenced like the other searches once fencing is in place.
+
 ## Layout
 
 The repo separates the production server (`src/`) from demo material (`demo/`).
@@ -449,6 +517,9 @@ Important variables:
 | `RBAC_IDENTITY_USER_CLAIM` | Claim matched against it: `preferred_username` (default), `sub`, `email` |
 | `RBAC_IDENTITY_GROUP_FIELD` | Payload field listing the groups (default `acl_groups`) |
 | `RBAC_IDENTITY_GROUP_DENYLIST` | Glob patterns of groups that never count (default: none) |
+| `PERSONAL_EMBEDDING_MODEL` | Embedding model of new personal collections (default: none, no personal collection is created) |
+| `PERSONAL_DATA_CLASS` | Data class recorded for a new personal collection (default `personal`) |
+| `PERSONAL_CHUNK_SIZE` / `PERSONAL_CHUNK_OVERLAP` | Characters per piece of a personal document and their overlap (default 2000 / 200) |
 
 ### Run
 
@@ -547,8 +618,8 @@ recorded there, and stores the text in the payload field `text` next to
 collection's data class (`data_class` of its metadata entry, `internal`
 without one), so the model gateway can refuse a route that may not see it.
 The answer is `{status, operation_id, count, data_class}`. Before anything is
-embedded the server refuses: a caller without `rw`, system collections, an
-identity collection without global manage, an id that is no
+embedded the server refuses: a caller without `rw`, system and personal
+collections, an identity collection without global manage, an id that is no
 point id, an empty text, `text` inside `payload`, and the rights fields of the
 identity filter (`acl_users`, `acl_groups`) from a caller without global
 manage. With global manage the rights fields must be lists of strings, and on

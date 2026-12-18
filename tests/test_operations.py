@@ -40,9 +40,19 @@ TOOLS_04: dict[str, dict[str, bool]] = {
     "refresh_acl": {},
 }
 STANDARD = {"describe_access", "check_access"}
-# Tools added in 0.7.0 that take text and embed it on the server.
+# Tools added in 0.7.0 that take text and embed it on the server, and the
+# personal collections.
 TOOLS_TEXT: dict[str, dict[str, bool]] = {
     "upsert_documents": {"collection": True, "documents": True},
+    "add_personal_document": {
+        "text": True, "document_id": False, "title": False, "metadata": False,
+    },
+    "list_personal_documents": {"limit": False, "offset": False},
+    "search_personal_documents": {"query": True, "limit": False},
+    "export_personal_documents": {"limit": False, "offset": False},
+    "delete_personal_document": {"document_id": True},
+    "export_personal_data": {"subject": True, "limit": False, "offset": False},
+    "erase_personal_data": {"subject": True},
 }
 
 
