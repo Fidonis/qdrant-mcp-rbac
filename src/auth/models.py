@@ -9,7 +9,10 @@ from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
     model_serializer,
+    model_validator,
 )
+
+from .holders import holder_type
 
 QdrantAccessLevel = Literal["r", "rw", "m"]
 DocPolicyDefault = Literal["allow", "deny"]
@@ -86,7 +89,12 @@ class CollectionAccess(BaseModel):
 
 
 class AclEntry(BaseModel):
-    """A single role-grant stored as a point in the ACL collection.
+    """A single grant stored as a point in the ACL collection.
+
+    The holder is a role, a group or a person (see :mod:`auth.holders`). A
+    grant whose ``holder_type`` does not fit the prefix of ``role`` is
+    refused, so a ``group:`` or ``user:`` holder stored without the field (or
+    a role carrying it) is skipped like any other malformed grant.
 
     For ``access == 'm'`` the ``collection`` field is informational only — the
     JWT builder collapses such a grant to a global manage token. Convention:
@@ -101,10 +109,31 @@ class AclEntry(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    # The holder: a role name, ``group:<path>`` or ``user:<sub>`` (auth/holders.py).
     role: str = Field(min_length=1)
     collection: str = Field(min_length=1)
     access: QdrantAccessLevel
     doc_policy: DocPolicy | None = None
+    # Stored only for a group or a person, and then required: releases that
+    # predate it skip the grant instead of reading the holder as a role name.
+    holder_type: Literal["group", "user"] | None = None
+
+    @model_validator(mode="after")
+    def _holder_type_matches_prefix(self) -> AclEntry:
+        expected = holder_type(self.role)
+        if (self.holder_type or "role") != expected:
+            raise ValueError(
+                f"holder_type {self.holder_type!r} does not fit the holder {self.role!r}"
+            )
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_role_holder_type(self, handler: SerializerFunctionWrapHandler) -> Any:
+        # A role grant keeps exactly the stored shape of earlier releases.
+        data = handler(self)
+        if isinstance(data, dict) and data.get("holder_type") is None:
+            data.pop("holder_type", None)
+        return data
 
 
 class QdrantToken(BaseModel):

@@ -40,18 +40,21 @@ def _build_components(
         settings.qdrant_jwt_secret,
         settings.rbac_service_token_ttl,
     )
+    identity = identity_filter_from_settings(settings)
     resolver = AclResolver(
         qdrant_url=settings.qdrant_url,
         acl_collection=settings.rbac_acl_collection,
         cache_ttl=settings.rbac_acl_cache_ttl,
         service_token_factory=service_token_factory,
-        identity_collection=identity_filter_from_settings(settings).configured_for,
+        identity_collection=identity.configured_for,
     )
     builder = QdrantJWTBuilder(
         secret=settings.qdrant_jwt_secret,
         admin_role=settings.rbac_admin_role,
         ttl_seconds=settings.qdrant_jwt_ttl,
         resolver=resolver,
+        # Group grants see the caller's groups exactly as the identity filter does.
+        groups_of=identity.groups_of,
     )
     return validator, resolver, builder, service_token_factory
 
@@ -67,7 +70,8 @@ def create_mcp(
             "MCP server exposing a Qdrant vector database. Every tool requires "
             "an OIDC bearer token in the Authorization header. Per-collection "
             "access is governed by grants stored in the ACL collection "
-            f"'{settings.rbac_acl_collection}'; admins (members of the "
+            f"'{settings.rbac_acl_collection}'. A grant is held by a role, by "
+            "a group ('group:<path>') or by one person ('user:<sub>'); admins (members of the "
             f"'{settings.rbac_admin_role}' role) bypass the ACL and may manage "
             "grants via the list_acl / grant_access / revoke_access / "
             "refresh_acl tools. describe_access and check_access answer with "

@@ -45,14 +45,15 @@ See the full [`docker/.env.example`](docker/.env.example) for every variable.
 3. The `JWTBuilder` derives a Qdrant JWT for the user:
    - If the user is in the **break-glass admin role** (`RBAC_ADMIN_ROLE`),
      a **global-manage** token is minted directly.
-   - Otherwise, the `AclResolver` returns the cached `role -> [grants]`
+   - Otherwise, the `AclResolver` returns the cached `holder -> [grants]`
      mapping built from the **ACL collection** (`RBAC_ACL_COLLECTION`,
-     default `_rbac_acl`).
+     default `_rbac_acl`). The caller holds the grants of its roles, of its
+     groups and of its own subject (see [Grant holders](#grant-holders-roles-groups-persons)).
 4. The Qdrant JWT is attached to the request scope.
 5. Each MCP tool checks the user's effective access for the targeted collection
    and forwards the request to Qdrant using the derived JWT.
 
-A user whose roles carry no grant is authenticated all the same: the derived
+A user who holds no grant is authenticated all the same: the derived
 JWT holds no access rule, `list_collections` returns an empty list and every
 other tool answers `forbidden`.
 
@@ -92,6 +93,15 @@ Each grant is one point in `_rbac_acl`. The point id is a deterministic
 { "role": "data-scientist", "collection": "embeddings_v2", "access": "rw" }
 ```
 
+`role` names the holder of the grant: a role, a group or a person (see
+[Grant holders](#grant-holders-roles-groups-persons)). A grant for a group or a
+person also stores `holder_type`:
+
+```json
+{ "role": "group:/finance", "collection": "reports", "access": "r", "holder_type": "group" }
+{ "role": "user:6f1c3a52-0d8e-4b7a-9c21-5e4f0a8b7d13", "collection": "reports", "access": "r", "holder_type": "user" }
+```
+
 `access` is one of:
 
 - `r` – read-only
@@ -107,6 +117,45 @@ written by a later release is not applied half-understood.
 
 The collection is auto-created on first read by the server using a self-minted
 service token.
+
+### Grant holders: roles, groups, persons
+
+The `role` argument of `grant_access`, `revoke_access` and `list_acl` (and the id
+of an `acl_grant` in `check_access`) names the holder of a grant in one of three
+forms:
+
+| Holder | Form | Matched against |
+|---|---|---|
+| Role | `finance` (no prefix) | the realm and client roles of the token, as selected by `OIDC_ROLE_SOURCE` and `OIDC_ROLE_CLIENTS` |
+| Group | `group:<path>`, e.g. `group:/finance` | the groups claim (`OIDC_GROUPS_CLAIM`), compared exactly, after dropping the groups matching `RBAC_IDENTITY_GROUP_DENYLIST` |
+| Person | `user:<sub>`, e.g. `user:6f1c3a52-…` | the token's `sub`, compared exactly |
+
+- The group must be written exactly as the groups claim lists it. Keycloak's
+  group membership mapper with *Full group path* on sends `/finance` and
+  `/finance/controlling`; with it off it sends `finance`. A grant for
+  `group:/finance` does not reach members of `/finance/controlling`: grant each
+  group that should read.
+- A person is named by `sub`, which does not change when the person changes the
+  user name or e-mail address. In Keycloak it is the user's id.
+- Grants of roles, groups and the person are merged per collection exactly like
+  the grants of several roles: the most permissive access wins and the
+  `doc_policy` values are merged ([Multi-role merge](#multi-role-merge)).
+  A group or a person may hold a manage grant (`m` on `*`) as well; the
+  break-glass `RBAC_ADMIN_ROLE` stays a role.
+- The prefixes are reserved. A role in the token whose name starts with `group:`
+  or `user:` matches no grant, so no client can mint a role that passes for a
+  person or a group. `grant_access` refuses `Group:` or `USER:` (a typo that would
+  silently be a role), an empty name after the prefix and a name with surrounding
+  whitespace.
+- Role grants keep their stored shape. A grant for a group or a person carries
+  `holder_type`; releases before 0.7.0 refuse that field and skip the grant, so a
+  rollback never reads `group:/finance` as a role of that name. A point whose
+  `holder_type` does not fit the prefix of `role`, or a `group:`/`user:` holder
+  stored without `holder_type`, is skipped as malformed.
+- `list_acl` names the `holder_type` (`role`, `group` or `user`) of every entry,
+  and `grant_access` answers with it.
+- `describe_access` and `check_access` are unchanged: rights from a group or a
+  person grant show up on the collections like rights from a role.
 
 ### Document-level access control (`doc_policy`)
 
@@ -477,18 +526,37 @@ at an external OIDC provider. Every variable is documented in
 
 1. Assign one user the `qdrant-admin` realm role in Keycloak.
 2. Start the server.
-3. As that user, call the `grant_access` tool to provision other roles:
+3. As that user, call the `grant_access` tool to provision other roles, groups
+   or persons:
 
 ```jsonc
-// MCP tool call
+// MCP tool calls
 {
   "tool": "grant_access",
   "args": { "role": "data-scientist", "collection": "embeddings_v2", "access": "rw" }
 }
+{
+  "tool": "grant_access",
+  "args": { "role": "group:/finance", "collection": "reports", "access": "r" }
+}
+{
+  "tool": "grant_access",
+  "args": { "role": "user:6f1c3a52-0d8e-4b7a-9c21-5e4f0a8b7d13", "collection": "reports", "access": "r" }
+}
+// remove one again
+{
+  "tool": "revoke_access",
+  "args": { "role": "group:/finance", "collection": "reports" }
+}
+// the grants of one holder
+{
+  "tool": "list_acl",
+  "args": { "role": "group:/finance" }
+}
 ```
 
 4. Other users with the `data-scientist` role now get an `rw` JWT scoped to
-   `embeddings_v2`.
+   `embeddings_v2`; members of `/finance` and the one person may read `reports`.
 
 ## Tools
 
@@ -536,7 +604,7 @@ if it is missing, so no manual step is needed.
 (`_rbac_acl`, `_collection_meta`) — use the admin tools or bootstrap instead — and,
 without global manage, on [identity collections](#identity-filter-per-person-and-group).
 
-The declared limits: collection names and roles 1 to 255 characters, `limit` 1 to
+The declared limits: collection names and grant holders 1 to 255 characters, `limit` 1 to
 1000 (`list_documents`: 1 to 10000), a `vector` of 1 to 65536 numbers, a `query`
 of 1 to 8000 characters, 1 to 10000 `points` or `point_ids` per call, point ids
 as a string of at most 64 characters or an integer from 0. Numbers and booleans
@@ -546,9 +614,9 @@ must be sent as such, not as strings.
 
 | Tool | Effect |
 |---|---|
-| `list_acl(role?)` | Return all grants, optionally filtered by role |
-| `grant_access(role, collection, access, doc_policy?)` | Idempotently upsert one grant; `m` only for `*`; marks grants on identity collections |
-| `revoke_access(role, collection)` | Remove a grant |
+| `list_acl(role?)` | Return all grants with their `holder_type`, optionally filtered by holder (`role` exactly as granted) |
+| `grant_access(role, collection, access, doc_policy?)` | Idempotently upsert one grant for a role, `group:<path>` or `user:<sub>`; `m` only for `*`; marks grants on identity collections |
+| `revoke_access(role, collection)` | Remove a grant (`role` exactly as granted) |
 | `refresh_acl()` | Force the in-memory cache to reload |
 
 Mutations invalidate the local cache immediately; out-of-band edits to the ACL
@@ -558,15 +626,15 @@ collection (e.g. via the Qdrant API directly) become visible after at most
 ### Standard operations: your own rights
 
 `describe_access` and `check_access` answer with the rights of the person in the
-token, as this server enforces them (roles → grants → collections). They return
-collection names, role names and rights only, never points or payloads. A
+token, as this server enforces them (roles, groups, subject → grants →
+collections). They return collection names, grant holders and rights only, never points or payloads. A
 collection the person holds no grant on, one that does not exist and the system
 collections look the same: absent, or not allowed.
 
 | Tool | Answer |
 |---|---|
-| `describe_access()` | `{scopes, as_of}`; one scope per set of rights: `{resource_type: "collection", ids_or_pattern: [names], rights}`. With global manage also `{resource_type: "acl_grant", ids_or_pattern: "*", rights}`: the grants of every role. A person without grants gets no scope. |
-| `check_access(resources, right)` | `{results}`: for 1 to 100 resources `{type, id}` (type `collection` with the collection name, or `acl_grant` with a role) and one right (`read`, `write`, `delete`), one `{type, id, allowed}` per asked resource, in the asked order. |
+| `describe_access()` | `{scopes, as_of}`; one scope per set of rights: `{resource_type: "collection", ids_or_pattern: [names], rights}`. With global manage also `{resource_type: "acl_grant", ids_or_pattern: "*", rights}`: the grants of every holder. A person without grants gets no scope. |
+| `check_access(resources, right)` | `{results}`: for 1 to 100 resources `{type, id}` (type `collection` with the collection name, or `acl_grant` with a role, `group:<path>` or `user:<sub>`) and one right (`read`, `write`, `delete`), one `{type, id, allowed}` per asked resource, in the asked order. |
 
 The rights follow the access level of the person's grant on a collection:
 
@@ -574,7 +642,7 @@ The rights follow the access level of the person's grant on a collection:
   `list_documents`).
 - `rw`: `read`, `write` (`upsert_points`) and `delete` (`delete_points`).
 - Global manage (`RBAC_ADMIN_ROLE` or a grant with access `m`): all three on every
-  collection, and on the grants of every role (`list_acl`, `grant_access`,
+  collection, and on the grants of every holder (`list_acl`, `grant_access`,
   `revoke_access`). Without global manage there is no right on any `acl_grant`.
 
 A `doc_policy` narrows which points a read returns, not the right on the collection.
