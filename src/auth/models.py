@@ -66,14 +66,20 @@ class DocPolicy(BaseModel):
     # collection (see auth/identity.py). Releases that predate it reject the
     # unknown field and skip the whole grant, which keeps a rollback closed.
     identity_filter: Literal["v1"] | None = None
+    # Set by the server, never by a caller, on every grant held by a group or a
+    # person (see auth/holders.py), for the same reason: releases that predate
+    # it skip the grant instead of reading ``group:/x`` as a role name.
+    holder: Literal["group", "user"] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_marker(self, handler: SerializerFunctionWrapHandler) -> Any:
-        # Without the marker the stored shape stays exactly what earlier
+        # Without the markers the stored shape stays exactly what earlier
         # releases (and other writers of the ACL collection) read and write.
         data = handler(self)
-        if isinstance(data, dict) and data.get("identity_filter") is None:
-            data.pop("identity_filter", None)
+        if isinstance(data, dict):
+            for marker in ("identity_filter", "holder"):
+                if data.get(marker) is None:
+                    data.pop(marker, None)
         return data
 
 
@@ -92,9 +98,10 @@ class AclEntry(BaseModel):
     """A single grant stored as a point in the ACL collection.
 
     The holder is a role, a group or a person (see :mod:`auth.holders`). A
-    grant whose ``holder_type`` does not fit the prefix of ``role`` is
-    refused, so a ``group:`` or ``user:`` holder stored without the field (or
-    a role carrying it) is skipped like any other malformed grant.
+    grant for a group or a person carries the marker ``holder`` in its
+    ``doc_policy``; a grant whose marker does not fit the prefix of ``role``
+    is refused, so a ``group:`` or ``user:`` holder stored without it (or a
+    role carrying it) is skipped like any other malformed grant.
 
     For ``access == 'm'`` the ``collection`` field is informational only — the
     JWT builder collapses such a grant to a global manage token. Convention:
@@ -114,26 +121,13 @@ class AclEntry(BaseModel):
     collection: str = Field(min_length=1)
     access: QdrantAccessLevel
     doc_policy: DocPolicy | None = None
-    # Stored only for a group or a person, and then required: releases that
-    # predate it skip the grant instead of reading the holder as a role name.
-    holder_type: Literal["group", "user"] | None = None
 
     @model_validator(mode="after")
-    def _holder_type_matches_prefix(self) -> AclEntry:
-        expected = holder_type(self.role)
-        if (self.holder_type or "role") != expected:
-            raise ValueError(
-                f"holder_type {self.holder_type!r} does not fit the holder {self.role!r}"
-            )
+    def _holder_marker_fits_prefix(self) -> AclEntry:
+        marker = self.doc_policy.holder if self.doc_policy is not None else None
+        if (marker or "role") != holder_type(self.role):
+            raise ValueError(f"holder marker {marker!r} does not fit the holder {self.role!r}")
         return self
-
-    @model_serializer(mode="wrap")
-    def _omit_role_holder_type(self, handler: SerializerFunctionWrapHandler) -> Any:
-        # A role grant keeps exactly the stored shape of earlier releases.
-        data = handler(self)
-        if isinstance(data, dict) and data.get("holder_type") is None:
-            data.pop("holder_type", None)
-        return data
 
 
 class QdrantToken(BaseModel):

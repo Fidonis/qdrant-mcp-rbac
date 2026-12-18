@@ -197,7 +197,7 @@ uv run pytest -q
 | `tests/test_access.py` | `describe_access` / `check_access`: rights per access level, global manage, no grants, unknown and system collections |
 | `tests/test_doc_filter.py` | Document-level filter building and policy merging |
 | `tests/test_facet.py` | Faceting (document inventory via Qdrant facets) |
-| `tests/test_holders.py` | Grant holders: prefixes, stored `holder_type`, matching of groups and `sub`, roles that look like holders, the denylist, the tools over MCP |
+| `tests/test_holders.py` | Grant holders: prefixes, the stored `holder` marker, matching of groups and `sub`, roles that look like holders, the denylist, the tools over MCP |
 | `tests/test_identity.py` | Identity filter: filter building, denied groups, guarded fields, the marker and what earlier releases make of it, the tools over MCP |
 | `tests/test_identity_qdrant.py` | Identity filter against a real Qdrant: per-caller results of every read tool, indexes, refused writes and filters, stored markers |
 | `tests/test_jwt_builder.py` | Qdrant JWT minting: admin role, ACL grants, multi-grant merging |
@@ -281,10 +281,12 @@ argument, so the input schemas stay unchanged. Groups are matched after the
 identity filter's normalisation (`IdentityFilter.groups_of`: duplicates dropped,
 denylist applied, exact comparison), persons by `sub`. Token roles carrying a
 holder prefix are dropped before the lookup, so a client role named
-`user:<sub>` never passes for that person. A group or person grant stores
-`holder_type`, which `AclEntry` requires to fit the prefix; releases that predate
-the field skip such grants. Role grants must keep their exact stored shape (no
-`holder_type` key).
+`user:<sub>` never passes for that person. `grant_access` marks a group or
+person grant with `holder` in its `doc_policy` (like the identity marker), and
+`AclEntry` requires the marker to fit the prefix. `AclEntry` of releases up to
+0.5.x ignores unknown top-level fields, so the marker must stay inside
+`DocPolicy` (`extra="forbid"` in every release), where it makes them skip the
+grant. Role grants must keep their exact stored shape (no `holder` key).
 
 ### UUID5 point IDs in `_rbac_acl`
 

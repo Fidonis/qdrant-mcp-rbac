@@ -10,9 +10,11 @@ A grant in the ACL collection names its holder in the field ``role``:
 
 The holder travels in the existing ``role`` argument of ``grant_access``,
 ``revoke_access`` and ``list_acl``, so the declared input schemas stay as they
-are. A grant for a group or a person also stores ``holder_type`` (``group`` or
-``user``). Releases that do not know the field reject the grant as malformed
-and skip it, so a rollback never reads ``group:/x`` as a role of that name.
+are. A grant for a group or a person carries the marker ``holder`` (``group``
+or ``user``) in its ``doc_policy``, next to the identity marker. Every earlier
+release refuses unknown fields in ``doc_policy`` and skips the grant, so a
+rollback never reads ``group:/x`` as a role of that name. A default-allow
+``doc_policy`` without conditions admits every document, as no policy does.
 
 A role in the token that itself starts with ``group:`` or ``user:`` never
 matches a grant: otherwise a client role named ``user:<sub>`` would pass for

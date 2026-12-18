@@ -95,11 +95,11 @@ Each grant is one point in `_rbac_acl`. The point id is a deterministic
 
 `role` names the holder of the grant: a role, a group or a person (see
 [Grant holders](#grant-holders-roles-groups-persons)). A grant for a group or a
-person also stores `holder_type`:
+person carries the marker `holder` in its `doc_policy`:
 
 ```json
-{ "role": "group:/finance", "collection": "reports", "access": "r", "holder_type": "group" }
-{ "role": "user:6f1c3a52-0d8e-4b7a-9c21-5e4f0a8b7d13", "collection": "reports", "access": "r", "holder_type": "user" }
+{ "role": "group:/finance", "collection": "reports", "access": "r",
+  "doc_policy": { "default": "allow", "conditions": [], "holder": "group" } }
 ```
 
 `access` is one of:
@@ -147,11 +147,14 @@ forms:
   person or a group. `grant_access` refuses `Group:` or `USER:` (a typo that would
   silently be a role), an empty name after the prefix and a name with surrounding
   whitespace.
-- Role grants keep their stored shape. A grant for a group or a person carries
-  `holder_type`; releases before 0.7.0 refuse that field and skip the grant, so a
-  rollback never reads `group:/finance` as a role of that name. A point whose
-  `holder_type` does not fit the prefix of `role`, or a `group:`/`user:` holder
-  stored without `holder_type`, is skipped as malformed.
+- Role grants keep their stored shape. `grant_access` stores a grant for a group
+  or a person with the marker `holder` (`group` or `user`) in its `doc_policy`;
+  without a `doc_policy` it stores `{"default": "allow", "conditions": []}`, which
+  admits every document just like no policy. Callers cannot send the marker. Every
+  release before 0.7.0 refuses the unknown field in `doc_policy` and skips the
+  grant, so a rollback never reads `group:/finance` as a role of that name. A point
+  whose marker does not fit the prefix of `role`, or a `group:`/`user:` holder
+  stored without the marker, is skipped as malformed.
 - `list_acl` names the `holder_type` (`role`, `group` or `user`) of every entry,
   and `grant_access` answers with it.
 - `describe_access` and `check_access` are unchanged: rights from a group or a

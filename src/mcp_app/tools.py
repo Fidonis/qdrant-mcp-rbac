@@ -411,6 +411,13 @@ def register_tools(
                 "invalid_input: collection: a manage grant ('m') is global; "
                 "store it for collection '*'"
             )
+        if kind != "role":
+            # Releases before this marker read the holder as a role name; with
+            # it they refuse the doc_policy and skip the grant. A default-allow
+            # policy without conditions admits what no policy admits.
+            doc_policy = (doc_policy or DocPolicy(default="allow")).model_copy(
+                update={"holder": kind}
+            )
         if access != "m" and identity.configured_for(collection):
             # The marker keeps the grant behind the identity filter even if the
             # configuration changes, and makes releases without the filter skip
@@ -424,7 +431,6 @@ def register_tools(
                 collection=collection,
                 access=access,
                 doc_policy=doc_policy,
-                holder_type=None if kind == "role" else kind,
             )
         except ValidationError as exc:
             logger.info("Rejected grant_access with invalid args: %s", exc.__class__.__name__)
