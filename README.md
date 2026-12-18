@@ -73,6 +73,13 @@ then its `jwks_uri`):
   provider does not reject freshly issued tokens.
 - **Key rotation**: keys are cached for `OIDC_JWKS_CACHE_TTL` seconds. A token
   with an unknown `kid` triggers exactly one JWKS refresh before it is rejected.
+- **Internal key address**: where the server has no route to the public issuer
+  URL, `OIDC_JWKS_URL` names an internal address of the keys (for Keycloak
+  `http://keycloak:8080/realms/<realm>/protocol/openid-connect/certs`); no
+  discovery document is read then. `OIDC_DISCOVERY_URL` instead names an
+  internal address of the discovery document, whose `jwks_uri` is used. With
+  either setting `iss` must equal `OIDC_ISSUER_URL` exactly as configured; the
+  `issuer` of an internal document is never trusted.
 - Roles are read from `realm_access.roles` and from every `resource_access.<client>.roles`
   by default. `OIDC_ROLE_SOURCE=realm` reads only the realm roles, `client` only the
   client roles; `OIDC_ROLE_CLIENTS` limits the client roles to the named clients.
@@ -429,6 +436,8 @@ Important variables:
 | `OIDC_ISSUER_URL` | Keycloak realm URL, e.g. `https://kc.example.com/realms/myrealm` |
 | `OIDC_AUDIENCE` | Expected `aud` claim, e.g. `mcp-server` |
 | `OIDC_JWKS_CACHE_TTL` | Cache TTL of the OIDC discovery document and JWKS (default 3600 s) |
+| `OIDC_JWKS_URL` | Internal address of the signing keys, used instead of the issuer's discovery (default: none) |
+| `OIDC_DISCOVERY_URL` | Internal address of the discovery document (default: `{OIDC_ISSUER_URL}/.well-known/openid-configuration`) |
 | `OIDC_ROLE_SOURCE` | Roles from `both` (default), `realm` or `client` |
 | `OIDC_ROLE_CLIENTS` | Comma-separated clients whose client roles count (default: all) |
 | `OIDC_GROUPS_CLAIM` | Claim listing the caller's groups (default `groups`) |

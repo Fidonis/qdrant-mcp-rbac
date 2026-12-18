@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     oidc_issuer_url: str = Field(min_length=1)
     oidc_audience: str = Field(min_length=1)
     oidc_jwks_cache_ttl: int = Field(default=3600, ge=0)
+    # Internal addresses for the signing keys, used instead of the public
+    # issuer URL when the server has no route to it. `iss` is still checked
+    # against OIDC_ISSUER_URL. OIDC_JWKS_URL wins over OIDC_DISCOVERY_URL.
+    oidc_jwks_url: str = ""
+    oidc_discovery_url: str = ""
     # Where roles are read from in the token: realm roles (`realm_access`),
     # client roles (`resource_access`) or both. `both` keeps the behaviour of
     # earlier releases; `realm` stops a client role of another application

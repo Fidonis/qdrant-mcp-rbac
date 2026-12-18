@@ -196,6 +196,7 @@ uv run pytest -q
 | `tests/test_doc_filter.py` | Document-level filter building and policy merging |
 | `tests/test_facet.py` | Faceting (document inventory via Qdrant facets) |
 | `tests/test_identity.py` | Identity filter: filter building, denied groups, guarded fields, the marker and what earlier releases make of it, the tools over MCP |
+| `tests/test_internal_jwks.py` | Signing keys from an internal JWKS or discovery URL, `iss` still the public issuer |
 | `tests/test_identity_qdrant.py` | Identity filter against a real Qdrant: per-caller results of every read tool, indexes, refused writes and filters, stored markers |
 | `tests/test_jwt_builder.py` | Qdrant JWT minting: admin role, ACL grants, multi-grant merging |
 | `tests/test_middleware.py` | Auth middleware: missing token, `/health`, a person without grants |
@@ -292,6 +293,7 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
 | `OIDC_ISSUER_URL` | OIDC issuer URL; discovery at `{issuer}/.well-known/openid-configuration` |
 | `OIDC_AUDIENCE` | Expected `aud` claim value in incoming tokens |
 | `OIDC_JWKS_CACHE_TTL` | How long the discovery document and JWKS are cached, in seconds (default: 3600) |
+| `OIDC_JWKS_URL` / `OIDC_DISCOVERY_URL` | Internal addresses of the signing keys or the discovery document; `iss` is still checked against `OIDC_ISSUER_URL` (default: none) |
 | `RBAC_ADMIN_ROLE` | Role that bypasses ACL entirely (default: `qdrant-admin`) |
 | `RBAC_ACL_COLLECTION` | Collection holding the role → grant mapping (default: `_rbac_acl`) |
 | `RBAC_ACL_CACHE_TTL` | How long the role → grant mapping is cached, in seconds (default: 60) |
