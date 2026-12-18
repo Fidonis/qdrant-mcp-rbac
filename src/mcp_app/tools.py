@@ -139,7 +139,7 @@ def register_tools(
     ) -> dict[str, Any]:
         """Run a vector similarity search. Requires read access, and a data class
         of the collection at most the route class of the request."""
-        token = _require_access(collection, "r")
+        token = await _require_read(collection, "search_collection")
         data_class = await _guard_class(collection, "search_collection")
 
         async def run() -> tuple[dict[str, Any], int]:
@@ -178,7 +178,7 @@ def register_tools(
         """
         if not query.strip():
             raise ToolError("query must be a non-empty string")
-        token = _require_access(collection, "r")
+        token = await _require_read(collection, "search_collection_by_text")
         data_class = await _guard_class(collection, "search_collection_by_text")
 
         async def run() -> tuple[dict[str, Any], int]:
@@ -235,7 +235,7 @@ def register_tools(
         page was reached. Requires read access, and a data class of the
         collection at most the route class of the request.
         """
-        token = _require_access(collection, "r")
+        token = await _require_read(collection, "scroll_collection")
         data_class = await _guard_class(collection, "scroll_collection")
 
         async def run() -> tuple[dict[str, Any], int]:
@@ -275,7 +275,7 @@ def register_tools(
         access, and a data class of the collection at most the route class of
         the request.
         """
-        token = _require_access(collection, "r")
+        token = await _require_read(collection, "list_documents")
         data_class = await _guard_class(collection, "list_documents")
 
         async def run() -> tuple[dict[str, Any], int]:
@@ -452,7 +452,7 @@ def register_tools(
         other than ``'*'``. On an identity collection the stored ``doc_policy``
         carries the marker ``identity_filter`` (see ``auth/identity.py``).
         """
-        token = await _require_admin_audited("grant_access", "write", role)
+        token = await _require_admin_audited("grant_access", "write", role, collection)
         if access == "m" and collection != "*":
             # A manage grant is global whatever collection it names; storing
             # it under a collection name would suggest a narrower right.
@@ -499,7 +499,7 @@ def register_tools(
             collection,
             access,
         )
-        await _audit("grant_access", "write", "allowed", ref=object_ref("acl_grant", role))
+        await _audit("grant_access", "write", "allowed", ref=_grant_ref(role, collection))
         return {"granted": entry.model_dump()}
 
     async def revoke_access(role: str, collection: str) -> dict[str, Any]:
@@ -510,7 +510,7 @@ def register_tools(
         If the ACL collection itself doesn't exist, returns
         ``{"removed": false}``.
         """
-        token = await _require_admin_audited("revoke_access", "delete", role)
+        token = await _require_admin_audited("revoke_access", "delete", role, collection)
         if not role.strip() or not collection.strip():
             raise ToolError("role and collection must be non-empty strings")
         point_id = acl_point_id(role, collection)
@@ -533,7 +533,7 @@ def register_tools(
             role,
             collection,
         )
-        await _audit("revoke_access", "delete", "allowed", ref=object_ref("acl_grant", role))
+        await _audit("revoke_access", "delete", "allowed", ref=_grant_ref(role, collection))
         return {"removed": True}
 
     async def set_collection_class(collection: str, data_class: str) -> dict[str, Any]:
@@ -544,9 +544,7 @@ def register_tools(
         the collection then reaches a request only while its route class is at
         least this class. A collection without a class is ``internal``.
         """
-        token = await _require_admin_audited(
-            "set_collection_class", "write", collection, kind="collection"
-        )
+        token = await _require_admin_audited("set_collection_class", "write", None, collection)
         if collection in system_collections:
             raise ToolError(f"the system collection '{collection}' has no data class")
         if collection not in await _existing_collections():
@@ -650,16 +648,35 @@ def register_tools(
             )
         )
 
+    async def _require_read(collection: str, operation: str) -> QdrantToken:
+        """``_require_access(collection, "r")`` that leaves a row when it refuses."""
+        try:
+            return _require_access(collection, "r")
+        except ToolError:
+            await _audit(operation, "read", "denied", ref=object_ref("collection", collection),
+                         error_code="forbidden")  # fmt: skip
+            raise
+
+    def _grant_ref(role: str, collection: str) -> dict[str, str] | None:
+        """The grant as ``<role>/<collection>``; the role alone for a global grant."""
+        return object_ref("acl_grant", f"{role}/{collection}") or object_ref("acl_grant", role)
+
     async def _require_admin_audited(
-        operation: str, effect: Effect, target: str, *, kind: str = "acl_grant"
+        operation: str, effect: Effect, role: str | None, collection: str
     ) -> QdrantToken:
-        """``_require_admin`` that leaves a row when it refuses."""
+        """``_require_admin`` that leaves a row when it refuses.
+
+        ``role`` names the grant asked for; without it the object is the collection.
+        """
         try:
             return _require_admin()
         except ToolError:
-            await _audit(
-                operation, effect, "denied", ref=object_ref(kind, target), error_code="forbidden"
+            ref = (
+                _grant_ref(role, collection)
+                if role is not None
+                else object_ref("collection", collection)
             )
+            await _audit(operation, effect, "denied", ref=ref, error_code="forbidden")
             raise
 
     async def _read_meta(collection: str) -> dict[str, Any] | None:

@@ -10,10 +10,12 @@ import httpx
 import pytest
 from conftest import ADMIN_ROLE, error_text, make_settings, structured
 from papaia_kit.audit import validate_event
+from papaia_kit.audit.outbox import OutboxError
 from test_data_class import Embeddings
 
 from auth.models import CollectionAccess, OIDCClaims
 from mcp_app.audit import AuditLog, build_row
+from mcp_app.server import create_app
 
 QUERY = "zebra-query-4711"
 CONTENT = "secret-document-body-0815"
@@ -103,8 +105,8 @@ async def test_grant_changes_leave_rows(mcp_client: Any, tmp_path: Path) -> None
                                                    "access": "m"}))
     rows = _rows(outbox)
     assert [(r["operation"], r["effect"], r["result"], r.get("object_ref")) for r in rows] == [
-        ("grant_access", "write", "allowed", {"type": "acl_grant", "id": "analyst"}),
-        ("revoke_access", "delete", "allowed", {"type": "acl_grant", "id": "analyst"}),
+        ("grant_access", "write", "allowed", {"type": "acl_grant", "id": "analyst/c"}),
+        ("revoke_access", "delete", "allowed", {"type": "acl_grant", "id": "analyst/c"}),
         ("set_collection_class", "write", "allowed", {"type": "collection", "id": "c"}),
         ("grant_access", "write", "allowed", {"type": "acl_grant", "id": "boss"}),
     ]
@@ -118,10 +120,23 @@ async def test_refused_admin_call_leaves_a_denied_row(mcp_client: Any, tmp_path:
         await mcp.call("grant_access", {"role": "team", "collection": "c", "access": "rw"})
         await mcp.call("set_collection_class", {"collection": "c", "data_class": "public"})
     rows = _rows(outbox)
-    assert [(r["operation"], r["result"], r["error_code"]) for r in rows] == [
-        ("grant_access", "denied", "forbidden"),
-        ("set_collection_class", "denied", "forbidden"),
+    assert [(r["operation"], r["result"], r["error_code"], r["object_ref"]) for r in rows] == [
+        ("grant_access", "denied", "forbidden", {"type": "acl_grant", "id": "team/c"}),
+        ("set_collection_class", "denied", "forbidden", {"type": "collection", "id": "c"}),
     ]
+
+
+async def test_read_without_grant_leaves_a_denied_row(mcp_client: Any, tmp_path: Path) -> None:
+    outbox = tmp_path / "outbox.sqlite3"
+    async with mcp_client(["team"], {}, ["c"],
+                          settings={"audit_outbox_path": str(outbox)}) as (mcp, _):
+        result = await mcp.call("search_collection_by_text", {"collection": "c", "query": QUERY})
+    assert error_text(result).startswith("forbidden")
+    (row,) = _rows(outbox)
+    assert (row["operation"], row["result"], row["error_code"]) == (
+        "search_collection_by_text", "denied", "forbidden")
+    assert "data_class" not in row
+    assert QUERY not in _dump(outbox)
 
 
 async def test_without_outbox_no_row_is_written(mcp_client: Any, tmp_path: Path) -> None:
@@ -150,3 +165,9 @@ def test_delivery_waits_without_certificate(tmp_path: Path) -> None:
                              audit_tls_dir=str(tmp_path / "missing"))
     assert AuditLog(settings).start_delivery() is None
     assert AuditLog(make_settings()).start_delivery() is None
+
+
+def test_unusable_outbox_stops_the_start(tmp_path: Path) -> None:
+    (tmp_path / "file").write_text("", encoding="utf-8")
+    with pytest.raises(OutboxError):
+        create_app(make_settings(audit_outbox_path=str(tmp_path / "file" / "outbox.sqlite3")))

@@ -158,6 +158,15 @@ class AuditLog:
                 self._outbox = FileAuditWriter(self._path, _RecordOnly(), source=self.writer)
             return self._outbox
 
+    def open(self) -> None:
+        """Open the outbox now, so a path the server cannot use stops the start.
+
+        Rows are records: a misconfigured outbox must be loud at start, not
+        lose every row quietly afterwards.
+        """
+        if self._path is not None:
+            self._writer()
+
     def record_sync(self, row: Mapping[str, Any]) -> None:
         """Store one row; never raises."""
         if self._path is None:

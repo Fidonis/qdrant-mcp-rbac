@@ -404,9 +404,11 @@ written with the kit's `FileAuditWriter`; when `AUDIT_TLS_DIR` holds the source
 certificate, a background thread delivers them to `papaia-audit` over mutual TLS
 and removes a row only once it is acknowledged. Without the certificate, or while
 `papaia-audit` cannot be reached, the rows wait in the outbox; a row that cannot
-be stored is logged by error class and never fails the call. Put the outbox on a
-persistent volume writable by the image's user (uid 999). Without
-`AUDIT_OUTBOX_PATH` the server writes no rows and runs on its own as before.
+be stored is logged by error class and never fails the call; an outbox path the
+server cannot use stops the start. In the image, the outbox belongs on the volume
+`/var/lib/qdrant-mcp-rbac` (owned by the image's user, uid 999; the compose file
+mounts `mcp_audit` there): `AUDIT_OUTBOX_PATH=/var/lib/qdrant-mcp-rbac/outbox.sqlite3`.
+Without `AUDIT_OUTBOX_PATH` the server writes no rows and runs on its own as before.
 
 ## Layout
 

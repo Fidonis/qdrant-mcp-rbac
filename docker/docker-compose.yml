@@ -16,6 +16,9 @@ services:
     ports:
       # Both sides read MCP_PORT from .env so a single variable change is enough.
       - "${MCP_PORT:-8000}:${MCP_PORT:-8000}"
+    volumes:
+      # Audit outbox: set AUDIT_OUTBOX_PATH=/var/lib/qdrant-mcp-rbac/outbox.sqlite3
+      - mcp_audit:/var/lib/qdrant-mcp-rbac
     restart: unless-stopped
     healthcheck:
       test:
@@ -44,3 +47,4 @@ services:
 
 volumes:
   qdrant_storage:
+  mcp_audit:

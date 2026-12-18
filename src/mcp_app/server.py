@@ -92,6 +92,7 @@ def create_app(settings: Settings) -> Starlette:
     """Build the ASGI app: MCP routes + auth middleware + /health."""
     validator, resolver, jwt_builder, service_token_factory = _build_components(settings)
     audit = AuditLog(settings)
+    audit.open()
     audit.start_delivery()
     mcp = create_mcp(settings, resolver, service_token_factory, audit)
 

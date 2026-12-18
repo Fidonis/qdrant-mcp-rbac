@@ -61,7 +61,12 @@ RUN apt-get update \
 # uid and gid stay 999, the ids the system account had before, and USER names
 # them as numbers so a runtime can tell that the user is not root.
 RUN groupadd --system --gid 999 app \
-    && useradd --system --uid 999 --gid app --home-dir /app --shell /usr/sbin/nologin app
+    && useradd --system --uid 999 --gid app --home-dir /app --shell /usr/sbin/nologin app \
+    && install -d -o 999 -g 999 -m 0700 /var/lib/qdrant-mcp-rbac
+
+# The audit outbox (AUDIT_OUTBOX_PATH) belongs on a volume mounted here; a new
+# named volume takes over the owner and mode of this folder.
+VOLUME ["/var/lib/qdrant-mcp-rbac"]
 
 WORKDIR /app
 
