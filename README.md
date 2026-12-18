@@ -524,6 +524,7 @@ counts as left out. The MCP tool annotations follow the declared effect (`read`,
 | `search_collection_by_text` | `r` on the target collection |
 | `scroll_collection` | `r` on the target collection |
 | `list_documents` | `r` on the target collection |
+| `search_my_collections` | `r` on each collection searched |
 | `search_collection_by_keyword` | `r` on the target collection |
 | `read_document` | `r` on the target collection |
 | `upsert_points` | `rw` on the target collection |
@@ -551,6 +552,19 @@ them. Any other collection is searched by the dense vector alone, as before.
 | Sparse vector config | `SparseVectorParams(modifier=Modifier.IDF)` (Qdrant computes the IDF part) |
 | Sparse vector content | `Document(text=<chunk text>, model="qdrant/bm25")` with Qdrant's default options; Qdrant 1.15.2 or later computes the BM25 weights on the server |
 | Query side | the query text as `Document(text=<query>, model="qdrant/bm25")`, so both sides tokenise alike |
+
+`search_my_collections(query, limit?, collections?)` searches every collection
+the caller may read (global manage: every collection) in one call, never the
+system collections. `collections` narrows it to a subset; a named collection
+without `r` is refused, not dropped. Each collection is searched like
+`search_collection_by_text`: with its own embedding model (the query is embedded
+once per model and data class), vector size check, hybrid fusion and document
+rights. The rankings are merged by reciprocal rank fusion, since scores of
+different models and of fused and dense searches are not comparable; each hit
+keeps its own `score` and names its `collection`. The answer lists the searched
+`collections` and the `skipped` ones with a reason (`no_embedding_model`,
+`vector_size_mismatch`, `unavailable`), so an empty result can be explained.
+A named collection that cannot be searched is refused with that reason instead.
 
 `search_collection_by_keyword` finds chunks whose payload field `text`
 (`SEARCH_TEXT_FIELD`) contains the query exactly, under the same rights

@@ -97,6 +97,26 @@ async def has_sparse_vector(client: AsyncQdrantClient, collection: str) -> bool:
     return SPARSE_VECTOR in sparse and isinstance(getattr(params, "vectors", None), VectorParams)
 
 
+# Constant of the reciprocal rank fusion across collections (the usual 60).
+RRF_K = 60
+
+
+def fuse_ranked(lists: list[list[dict[str, Any]]], limit: int) -> list[dict[str, Any]]:
+    """Merge rankings of several collections by reciprocal rank fusion.
+
+    Scores of different collections are not comparable (other embedding
+    models, fused or dense scores), their ranks are. Each hit keeps its own
+    ``score``; ties go to the higher score.
+    """
+    scored: list[tuple[float, float, dict[str, Any]]] = []
+    for hits in lists:
+        for rank, hit in enumerate(hits):
+            raw = hit.get("score")
+            scored.append((1.0 / (RRF_K + rank + 1), float(raw) if raw is not None else 0.0, hit))
+    scored.sort(key=lambda item: (-item[0], -item[1]))
+    return [hit for _, _, hit in scored[:limit]]
+
+
 def prefetch_depth(limit: int) -> int:
     """Candidates each ranking contributes to the fusion."""
     return min(max(2 * limit, 20), 1000)

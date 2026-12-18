@@ -208,6 +208,47 @@
       }
     },
     {
+      "name": "search_my_collections",
+      "version": 1,
+      "effect": "read",
+      "retry": "safe",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "query"
+        ],
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "collections": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object"
+      }
+    },
+    {
       "name": "search_collection_by_keyword",
       "version": 1,
       "effect": "read",

@@ -172,6 +172,108 @@ def register_tools(
 
         return await _audited_read("search_collection_by_text", collection, data_class, run)
 
+    async def search_my_collections(
+        query: str,
+        limit: int = 10,
+        collections: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Search every collection you may read with one natural-language query.
+
+        Searches all collections you hold read access on, or only the ones
+        named in ``collections`` (a name you may not read is refused, not
+        skipped). Each collection is searched like ``search_collection_by_text``,
+        with its own embedding model and its own document rights; the hits are
+        merged by rank and each names its ``collection``. ``collections`` in the
+        answer lists what was searched, ``skipped`` what was not and why (for
+        example ``no_embedding_model``), so an empty result can be explained.
+        Requires read access on each collection searched.
+        """
+        operation = "search_my_collections"
+        if not query.strip():
+            raise ToolError("query must be a non-empty string")
+        token = _require_qdrant_token()
+        readable = await _readable_collections(token)
+        explicit = collections is not None
+        targets = list(dict.fromkeys(collections)) if collections is not None else readable
+        if explicit:
+            for name in targets:
+                if name in system_collections:
+                    raise ToolError(
+                        f"forbidden: the system collection '{name}' cannot be searched"
+                    )
+                await _require_read(name, operation)
+                if token.has_global_manage and name not in readable:
+                    raise ToolError(f"not_found: collection '{name}' does not exist")
+
+        skipped: list[dict[str, str]] = []
+
+        def skip(name: str, exc: ToolError, default: str) -> None:
+            if explicit:
+                raise exc
+            prefix = str(exc).split(":", 1)[0]
+            reason = prefix if re.fullmatch(r"[a-z_]{1,40}", prefix) else default
+            skipped.append({"collection": name, "reason": reason})
+
+        # (collection, data class, embedding model, vector size)
+        plans: list[tuple[str, str, str, int | None]] = []
+        for name in targets:
+            try:
+                data_class = await _guard_class(name, operation)
+                meta = await _read_meta(name)
+            except ToolError as exc:
+                skip(name, exc, "unavailable")
+                continue
+            try:
+                model_name, dimension = _embedding_of(name, meta or {})
+            except ToolError as exc:
+                skip(name, ToolError(f"no_embedding_model: {exc}"), "no_embedding_model")
+                continue
+            plans.append((name, data_class, model_name, dimension))
+
+        # One embedding per model and data class: each request names exactly
+        # the class of the collections it serves.
+        vectors: dict[tuple[str, str], list[float]] = {}
+        for _, data_class, model_name, _ in plans:
+            if (model_name, data_class) not in vectors:
+                vectors[(model_name, data_class)] = await _embed_text(
+                    query, model=model_name, data_class=data_class
+                )
+
+        rankings: list[list[dict[str, Any]]] = []
+        searched: list[tuple[str, str]] = []
+        for name, data_class, model_name, dimension in plans:
+            vector = vectors[(model_name, data_class)]
+            try:
+                _check_dimension(name, model_name, dimension, vector)
+            except ToolError as exc:
+                skip(name, ToolError(f"vector_size_mismatch: {exc}"), "vector_size_mismatch")
+                continue
+            effective_filter, deny_all, redact = await _read_filter(token, name, None)
+            hits: list[dict[str, Any]] = []
+            if not deny_all:
+                try:
+                    hits = await _text_hits(token, name, query, vector, limit, effective_filter)
+                except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+                    logger.info(
+                        "Search of collection '%s' failed: %s", name, exc.__class__.__name__
+                    )
+                    skip(name, ToolError(f"unavailable: collection '{name}'"), "unavailable")
+                    continue
+            rankings.append([{**hit, "collection": name} for hit in _redacted(hits, redact)])
+            searched.append((name, data_class))
+
+        merged = retrieval.fuse_ranked(rankings, limit)
+        results = retrieval.shape_hits(merged, with_payload=True)
+        for name, data_class in searched:
+            count = sum(1 for hit in results if hit["collection"] == name)
+            await _audit_hits(operation, name, data_class, count)
+        return {
+            **_fenced(results),
+            "count": len(results),
+            "collections": [name for name, _ in searched],
+            "skipped": skipped,
+        }
+
     async def search_collection_by_keyword(
         collection: str,
         query: str,
@@ -662,6 +764,19 @@ def register_tools(
 
     # --------------------- helpers (scoped to closure) --------------------
 
+    async def _readable_collections(token: QdrantToken) -> list[str]:
+        """The collections the caller may read, without the server's own."""
+        if token.has_global_manage:
+            return sorted(await _existing_collections())
+        return sorted(
+            {
+                rule.collection
+                for rule in token.access_rules
+                if access_satisfies(rule.access, "r") and rule.collection != "*"
+            }
+            - system_collections
+        )
+
     def _embedding_of(collection: str, meta: dict[str, Any]) -> tuple[str, int | None]:
         """The embedding model and vector size recorded for ``collection``."""
         model_name = meta.get("embedding_model")
@@ -926,6 +1041,7 @@ def register_tools(
         search_collection_by_text,
         scroll_collection,
         list_documents,
+        search_my_collections,
         search_collection_by_keyword,
         read_document,
         upsert_points,

@@ -43,6 +43,7 @@ STANDARD = {"describe_access", "check_access"}
 # Read tools added in 0.7.0.
 TOOLS_07: dict[str, dict[str, bool]] = {
     "read_document": {"collection": True, "source": True, "offset": False, "limit": False},
+    "search_my_collections": {"query": True, "limit": False, "collections": False},
     "search_collection_by_keyword": {
         "collection": True, "query": True, "limit": False, "offset": False,
         "query_filter": False, "with_payload": False,
@@ -149,6 +150,10 @@ SECRET = "confidential-value"
         ("refresh_acl", {"now": True}, "arguments: additionalProperties"),
         ("describe_access", {"collection": "c"}, "arguments: additionalProperties"),
         ("read_document", {"collection": "c"}, "arguments: required"),
+        ("search_my_collections", {"query": SECRET, "collections": []},
+         "collections: minItems"),
+        ("search_my_collections", {"query": SECRET, "collections": [""]},
+         "collections.0: minLength"),
         ("search_collection_by_keyword", {"collection": "c", "query": ""}, "query: minLength"),
         ("search_collection_by_keyword", {"collection": "c", "query": SECRET, "limit": 0},
          "limit: minimum"),
