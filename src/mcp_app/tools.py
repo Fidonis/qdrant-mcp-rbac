@@ -22,6 +22,7 @@ from qdrant_client.models import FieldCondition, Filter, MatchValue, PointStruct
 
 from auth.acl import ACL_SCROLL_PAGE_SIZE, AclResolver, acl_point_id, make_acl_point
 from auth.doc_filter import DENY_ALL, build_doc_filter, combine_with_user_filter
+from auth.holders import holder_error, holder_type
 from auth.identity import IDENTITY_MARKER, identity_filter_from_settings
 from auth.models import (
     AclEntry,
@@ -298,9 +299,11 @@ def register_tools(
     # --------------------------- ACL tools --------------------------
 
     async def list_acl(role: str | None = None) -> dict[str, Any]:
-        """List role grants stored in the ACL collection. Admin only.
+        """List the grants stored in the ACL collection. Admin only.
 
-        Optionally filter by ``role``.
+        Optionally filter by ``role``, the holder exactly as granted: a role
+        name, ``group:<path>`` or ``user:<sub>``. Every entry names its
+        ``holder_type`` (``role``, ``group`` or ``user``).
         """
         token = _require_admin()
         flt: Filter | None = None
@@ -324,7 +327,11 @@ def register_tools(
                     next_offset = cast("str | int | None", raw_offset)
                     for point in points:
                         if point.payload:
-                            entries.append(dict(point.payload))
+                            entry = dict(point.payload)
+                            holder = entry.get("role")
+                            if isinstance(holder, str):
+                                entry.setdefault("holder_type", holder_type(holder))
+                            entries.append(entry)
                     if next_offset is None:
                         break
             except UnexpectedResponse as exc:
@@ -341,9 +348,17 @@ def register_tools(
     ) -> dict[str, Any]:
         """Grant ``role`` the given ``access`` on ``collection``. Admin only.
 
-        Idempotent — the (role, collection) pair maps to a deterministic
+        ``role`` names the holder of the grant:
+
+        * a realm or client role, for example ``finance``;
+        * ``group:<path>``, a group exactly as the token's groups claim lists
+          it, for example ``group:/finance`` (Keycloak with full group paths);
+        * ``user:<sub>``, one person by the token's ``sub``.
+
+        Idempotent — the (holder, collection) pair maps to a deterministic
         point id, so subsequent calls update the existing grant in place.
-        For global manage grants pass ``collection='*'`` and ``access='m'``.
+        For global manage grants pass ``collection='*'`` and ``access='m'``;
+        that is allowed for groups and persons as well.
 
         Optional ``doc_policy`` restricts which documents the role can see in
         ``collection``. The server translates it into a Qdrant payload filter
@@ -385,12 +400,23 @@ def register_tools(
         carries the marker ``identity_filter`` (see ``auth/identity.py``).
         """
         token = _require_admin()
+        problem = holder_error(role)
+        if problem is not None:
+            raise ToolError(f"invalid_input: role: {problem}")
+        kind = holder_type(role)
         if access == "m" and collection != "*":
             # A manage grant is global whatever collection it names; storing
             # it under a collection name would suggest a narrower right.
             raise ToolError(
                 "invalid_input: collection: a manage grant ('m') is global; "
                 "store it for collection '*'"
+            )
+        if kind != "role":
+            # Releases before this marker read the holder as a role name; with
+            # it they refuse the doc_policy and skip the grant. A default-allow
+            # policy without conditions admits what no policy admits.
+            doc_policy = (doc_policy or DocPolicy(default="allow")).model_copy(
+                update={"holder": kind}
             )
         if access != "m" and identity.configured_for(collection):
             # The marker keeps the grant behind the identity filter even if the
@@ -425,16 +451,19 @@ def register_tools(
         await resolver.invalidate()
         claims = _require_claims()
         logger.warning(
-            "ACL.grant sub=%s role=%s collection=%s access=%s",
+            "ACL.grant sub=%s holder=%s collection=%s access=%s",
             claims.sub,
             role,
             collection,
             access,
         )
-        return {"granted": entry.model_dump()}
+        return {"granted": {**entry.model_dump(), "holder_type": kind}}
 
     async def revoke_access(role: str, collection: str) -> dict[str, Any]:
         """Revoke a grant for ``(role, collection)``. Admin only.
+
+        ``role`` is the holder exactly as granted: a role name,
+        ``group:<path>`` or ``user:<sub>``.
 
         Idempotent: returns ``{"removed": true}`` whenever no such grant
         exists after the call, whether or not one existed beforehand.
@@ -459,7 +488,7 @@ def register_tools(
         await resolver.invalidate()
         claims = _require_claims()
         logger.warning(
-            "ACL.revoke sub=%s role=%s collection=%s",
+            "ACL.revoke sub=%s holder=%s collection=%s",
             claims.sub,
             role,
             collection,
@@ -477,7 +506,7 @@ def register_tools(
     async def describe_access() -> dict[str, Any]:
         """Describe your own rights on this server: the collections you may read,
         write (upsert points) or delete in (delete points), grouped by rights, and,
-        with global manage, the grants of every role (``acl_grant``, pattern ``*``).
+        with global manage, the grants of every holder (``acl_grant``, pattern ``*``).
         Collection names and rights only, never points or payloads.
         """
         token = _require_qdrant_token()
@@ -493,7 +522,8 @@ def register_tools(
     ) -> dict[str, Any]:
         """Check one right (read, write or delete) on up to 100 resources, each
         ``{type, id}`` with type ``collection`` (id = collection name) or
-        ``acl_grant`` (id = role): allowed or not for each, in the asked order. A
+        ``acl_grant`` (id = role, ``group:<path>`` or ``user:<sub>``): allowed or
+        not for each, in the asked order. A
         collection you hold no grant on and one that does not exist are both not
         allowed.
         """

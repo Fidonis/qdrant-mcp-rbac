@@ -22,7 +22,8 @@ qdrant-mcp-rbac/
 │   ├── auth/
 │   │   ├── models.py       # Pydantic models: OIDCClaims, AclEntry, DocPolicy, QdrantToken
 │   │   ├── oidc.py         # OIDCValidator: JWKS caching, token validation (PyJWT)
-│   │   ├── acl.py          # AclResolver: role→grant mapping with TTL cache
+│   │   ├── acl.py          # AclResolver: holder→grant mapping with TTL cache
+│   │   ├── holders.py      # Grant holders: roles, group:<path>, user:<sub>
 │   │   ├── jwt_builder.py  # QdrantJWTBuilder: derive scoped Qdrant JWTs
 │   │   ├── doc_filter.py   # Document-level policy filter building and merging
 │   │   └── identity.py     # Identity filter: points readable per person and group
@@ -44,6 +45,7 @@ qdrant-mcp-rbac/
 │   ├── test_access.py      # describe_access / check_access
 │   ├── test_doc_filter.py  # Unit tests for document-level filter building
 │   ├── test_facet.py       # Faceting (document inventory) tests
+│   ├── test_holders.py     # Grants held by groups and persons
 │   ├── test_identity.py    # Identity filter: filter, marker, tools
 │   ├── test_identity_qdrant.py # Identity filter against a real Qdrant (skipped without one)
 │   ├── test_jwt_builder.py # Qdrant JWT minting from OIDC claims and ACL grants
@@ -82,8 +84,8 @@ OIDCAuthMiddleware  (mcp_app/middleware.py)
 QdrantJWTBuilder.build()  (auth/jwt_builder.py)
   │  admin role?  → global-manage Qdrant JWT (ACL bypassed)
   │  otherwise    → AclResolver.get_mapping()
-  │                 maps OIDC roles → collection grants
-  │                 merges multi-role grants per collection
+  │                 maps roles, group:<path>, user:<sub> → collection grants
+  │                 merges the caller's grants per collection
   ▼
 MCP tool call  (mcp_app/tools.py)
   │  receives QdrantToken via request state
@@ -98,7 +100,7 @@ Qdrant
 
 | Collection | Purpose |
 |---|---|
-| `_rbac_acl` | Role → collection grants; readable only with the service API key |
+| `_rbac_acl` | Holder (role, group, person) → collection grants; readable only with the service API key |
 | `_collection_meta` | Embedding model name per user collection |
 
 ### Multi-role grant merging
@@ -195,6 +197,7 @@ uv run pytest -q
 | `tests/test_access.py` | `describe_access` / `check_access`: rights per access level, global manage, no grants, unknown and system collections |
 | `tests/test_doc_filter.py` | Document-level filter building and policy merging |
 | `tests/test_facet.py` | Faceting (document inventory via Qdrant facets) |
+| `tests/test_holders.py` | Grant holders: prefixes, the stored `holder` marker, matching of groups and `sub`, roles that look like holders, the denylist, the tools over MCP |
 | `tests/test_identity.py` | Identity filter: filter building, denied groups, guarded fields, the marker and what earlier releases make of it, the tools over MCP |
 | `tests/test_identity_qdrant.py` | Identity filter against a real Qdrant: per-caller results of every read tool, indexes, refused writes and filters, stored markers |
 | `tests/test_jwt_builder.py` | Qdrant JWT minting: admin role, ACL grants, multi-grant merging |
@@ -269,6 +272,21 @@ schema accepts.
 ### ACL cache invalidation
 
 `AclResolver` caches the role → grant mapping with a TTL (`ACL_CACHE_TTL_SECONDS`). Any write to `_rbac_acl` (grant, revoke) must call `AclResolver.invalidate()` immediately after to force a fresh load on the next request. This is already done in the built-in admin tools; follow the same pattern if adding new admin operations.
+
+### Grant holders
+
+The `role` field of a grant names its holder: a plain role name, `group:<path>`
+or `user:<sub>` (`auth/holders.py`). The holder travels in the declared `role`
+argument, so the input schemas stay unchanged. Groups are matched after the
+identity filter's normalisation (`IdentityFilter.groups_of`: duplicates dropped,
+denylist applied, exact comparison), persons by `sub`. Token roles carrying a
+holder prefix are dropped before the lookup, so a client role named
+`user:<sub>` never passes for that person. `grant_access` marks a group or
+person grant with `holder` in its `doc_policy` (like the identity marker), and
+`AclEntry` requires the marker to fit the prefix. `AclEntry` of releases up to
+0.5.x ignores unknown top-level fields, so the marker must stay inside
+`DocPolicy` (`extra="forbid"` in every release), where it makes them skip the
+grant. Role grants must keep their exact stored shape (no `holder` key).
 
 ### UUID5 point IDs in `_rbac_acl`
 
