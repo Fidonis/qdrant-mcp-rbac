@@ -201,6 +201,7 @@ uv run pytest -q
 | `tests/test_identity.py` | Identity filter: filter building, denied groups, guarded fields, the marker and what earlier releases make of it, the tools over MCP |
 | `tests/test_internal_jwks.py` | Signing keys from an internal JWKS or discovery URL, `iss` still the public issuer |
 | `tests/test_identity_qdrant.py` | Identity filter against a real Qdrant: per-caller results of every read tool, indexes, refused writes and filters, stored markers |
+| `tests/test_retrieval_qdrant.py` | Against a real Qdrant: hybrid fusion with server-side BM25, keyword search and full-text index, `read_document`, `search_my_collections`, each under the identity filter (skipped without one) |
 | `tests/test_jwt_builder.py` | Qdrant JWT minting: admin role, ACL grants, multi-grant merging |
 | `tests/test_middleware.py` | Auth middleware: missing token, `/health`, a person without grants |
 | `tests/test_oidc_validator.py` | OIDC validation: signature, expiry, audience, issuer, key rotation, algorithm confusion |
