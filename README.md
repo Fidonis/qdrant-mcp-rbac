@@ -451,6 +451,10 @@ Important variables:
 | `EMBEDDING_META_COLLECTION` | Collection storing per-collection embedding metadata (default `_collection_meta`) |
 | `SEARCH_HYBRID` | Fuse dense and BM25 rankings in collections with the sparse vector `text-sparse` (default `true`) |
 | `SEARCH_TEXT_FIELD` | Payload field holding the chunk text, for keyword search and reranking (default `text`) |
+| `RERANK_MODEL` | Rerank model alias of the gateway; empty (default) turns reranking off |
+| `RERANK_API_URL` / `RERANK_API_KEY` | Base URL of the `/rerank` route and its bearer token (default: `EMBEDDING_API_URL` / `EMBEDDING_API_KEY`) |
+| `RERANK_CANDIDATES` | Candidates fetched per search for reranking, N (default 50, at most 1000); the call's `limit` is K |
+| `RERANK_TIMEOUT` | Timeout of a rerank request in seconds (default 10); on timeout the search order is kept |
 | `RBAC_ADMIN_ROLE` | OIDC role granting global manage (default `qdrant-admin`) |
 | `RBAC_ACL_COLLECTION` | Qdrant collection storing grants (default `_rbac_acl`) |
 | `RBAC_ACL_CACHE_TTL` | In-memory ACL cache TTL (default 60 s) |
@@ -552,6 +556,20 @@ them. Any other collection is searched by the dense vector alone, as before.
 | Sparse vector config | `SparseVectorParams(modifier=Modifier.IDF)` (Qdrant computes the IDF part) |
 | Sparse vector content | `Document(text=<chunk text>, model="qdrant/bm25")` with Qdrant's default options; Qdrant 1.15.2 or later computes the BM25 weights on the server |
 | Query side | the query text as `Document(text=<query>, model="qdrant/bm25")`, so both sides tokenise alike |
+
+**Reranking (optional).** With `RERANK_MODEL` set (an alias of the gateway, for
+example LiteLLM), `search_collection_by_text` and `search_my_collections` fetch
+`RERANK_CANDIDATES` candidates (at least `limit`), send their `text` with the
+query to `{RERANK_API_URL}/rerank` (`{"model", "query", "documents", "top_n"}`,
+answer `{"results": [{"index", "relevance_score"}]}`) and return the best `limit`
+in the reranker's order, each with `rerank_score`; the answer then says
+`reranked: true`. Each request carries `x-papaia-data-class` with the data class
+of the collection; `search_my_collections` sends one request per data class, so
+a request never carries text of another class. If the reranker is unreachable,
+slow, answers an error or an unusable result, the search order is kept
+(`reranked: false`) and only the class of the error is logged. Without
+`RERANK_MODEL` nothing changes. `search_collection` (a vector, no query text) and
+the keyword search are never reranked.
 
 `search_my_collections(query, limit?, collections?)` searches every collection
 the caller may read (global manage: every collection) in one call, never the

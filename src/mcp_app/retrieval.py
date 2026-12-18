@@ -24,11 +24,19 @@ part is computed by Qdrant at query time. The query side sends the query text
 the same way, so both sides tokenise identically. A collection with that sparse
 vector is searched with both rankings fused by reciprocal rank fusion; any
 other collection by the dense vector alone.
+
+Reranking (optional, ``RERANK_MODEL``): the text searches fetch N candidates
+(``RERANK_CANDIDATES``), send their text to the ``/rerank`` route of the gateway
+(the Cohere/Jina shape LiteLLM serves) and return the best ``limit`` in the
+reranker's order. A reranker that fails or answers something unusable leaves
+the order of the search as it is.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, cast
 
+import httpx
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
     Document,
@@ -42,6 +50,8 @@ from qdrant_client.models import (
     TokenizerType,
     VectorParams,
 )
+
+logger = logging.getLogger(__name__)
 
 SPARSE_VECTOR = "text-sparse"
 SPARSE_MODEL = "qdrant/bm25"
@@ -279,3 +289,89 @@ def _chunk_index(chunk: dict[str, Any]) -> int:
     payload = cast("dict[str, Any]", chunk.get("payload") or {})
     value = payload.get(CHUNK_INDEX_FIELD)
     return value if isinstance(value, int) else 0
+
+
+class Reranker:
+    """Client of a ``/rerank`` route; off when no model is configured."""
+
+    def __init__(
+        self,
+        *,
+        url: str,
+        api_key: str,
+        model: str,
+        candidates: int,
+        text_field: str,
+        timeout: float,
+    ) -> None:
+        self.url = f"{url.rstrip('/')}/rerank"
+        self.api_key = api_key
+        self.model = model
+        self.candidates = candidates
+        self.text_field = text_field
+        self.timeout = timeout
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.model)
+
+    def depth(self, limit: int) -> int:
+        """How many candidates a search fetches for ``limit`` hits."""
+        return min(max(self.candidates, limit), 1000) if self.enabled else limit
+
+    def _text(self, hit: dict[str, Any]) -> str:
+        payload = hit.get("payload")
+        value = payload.get(self.text_field) if isinstance(payload, dict) else None
+        return value if isinstance(value, str) else ""
+
+    async def rerank(
+        self, query: str, hits: list[dict[str, Any]], *, top_k: int, data_class: str
+    ) -> list[dict[str, Any]] | None:
+        """The best ``top_k`` of ``hits`` in the reranker's order, each with
+        ``rerank_score``; ``None`` when the reranker cannot be used.
+
+        The request names the data class of the texts it carries, so the
+        gateway can keep them on a route cleared for that class.
+        """
+        if not hits:
+            return []
+        headers = {"Content-Type": "application/json", CLASS_HEADER: data_class}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        body = {
+            "model": self.model,
+            "query": query,
+            "documents": [self._text(hit) for hit in hits],
+            "top_n": min(top_k, len(hits)),
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(self.url, json=body, headers=headers)
+        except httpx.HTTPError as exc:
+            logger.warning("Rerank endpoint unreachable: %s", exc.__class__.__name__)
+            return None
+        if response.status_code >= 400:
+            logger.warning("Rerank endpoint returned status %d", response.status_code)
+            return None
+        try:
+            ranked = _ranked(response.json(), len(hits))
+        except (ValueError, KeyError, TypeError):
+            logger.warning("Rerank endpoint returned an unexpected payload")
+            return None
+        return [{**hits[index], "rerank_score": score} for index, score in ranked[:top_k]]
+
+
+def _ranked(data: Any, size: int) -> list[tuple[int, float]]:
+    """``(index, score)`` pairs of a rerank answer, best first; refuses a bad one."""
+    pairs: list[tuple[int, float]] = []
+    for item in data["results"]:
+        index, score = item["index"], item["relevance_score"]
+        if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < size:
+            raise ValueError("index out of range")
+        if not isinstance(score, int | float) or isinstance(score, bool):
+            raise ValueError("score is not a number")
+        pairs.append((index, float(score)))
+    if len({index for index, _ in pairs}) != len(pairs):
+        raise ValueError("duplicate index")
+    pairs.sort(key=lambda pair: -pair[1])
+    return pairs

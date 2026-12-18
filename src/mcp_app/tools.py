@@ -84,6 +84,14 @@ def register_tools(
     hybrid_seen: dict[str, tuple[bool, float]] = {}
     # Collections whose full-text index is known to exist in this process.
     text_indexed: set[str] = set()
+    reranker = retrieval.Reranker(
+        url=settings.rerank_api_url.strip() or embedding_api_url,
+        api_key=settings.rerank_api_key or embedding_api_key,
+        model=settings.rerank_model.strip(),
+        candidates=settings.rerank_candidates,
+        text_field=text_field,
+        timeout=settings.rerank_timeout,
+    )
 
     # -------------------------- data tools --------------------------
 
@@ -150,9 +158,10 @@ def register_tools(
         embeddings endpoint using the model that was used to vectorize this
         collection (looked up in the meta collection). In a collection that
         also holds keyword (BM25) vectors both rankings are fused, so exact
-        terms such as article numbers or names are found as well. Hits carry
-        ``page_start``/``page_end`` when the ingest recorded the pages.
-        Requires read access.
+        terms such as article numbers or names are found as well. Where the
+        server reranks, hits come in the reranker's order with their
+        ``rerank_score``. Hits carry ``page_start``/``page_end`` when the ingest
+        recorded the pages. Requires read access.
         """
         if not query.strip():
             raise ToolError("query must be a non-empty string")
@@ -166,9 +175,18 @@ def register_tools(
             )
             if deny_all:
                 return {**_fenced([]), "count": 0}, 0
-            hits = await _text_hits(token, collection, query, vector, limit, effective_filter)
+            hits = await _text_hits(
+                token, collection, query, vector, reranker.depth(limit), effective_filter
+            )
+            extra: dict[str, Any] = {}
+            if reranker.enabled:
+                reranked = await reranker.rerank(
+                    query, hits, top_k=limit, data_class=data_class
+                )
+                extra["reranked"] = reranked is not None
+                hits = reranked if reranked is not None else hits[:limit]
             results = retrieval.shape_hits(_redacted(hits, redact), with_payload=with_payload)
-            return {**_fenced(results), "count": len(results)}, len(results)
+            return {**_fenced(results), "count": len(results), **extra}, len(results)
 
         return await _audited_read("search_collection_by_text", collection, data_class, run)
 
@@ -183,7 +201,8 @@ def register_tools(
         named in ``collections`` (a name you may not read is refused, not
         skipped). Each collection is searched like ``search_collection_by_text``,
         with its own embedding model and its own document rights; the hits are
-        merged by rank and each names its ``collection``. ``collections`` in the
+        merged by rank (or by the reranker's score where the server reranks)
+        and each names its ``collection``. ``collections`` in the
         answer lists what was searched, ``skipped`` what was not and why (for
         example ``no_embedding_model``), so an empty result can be explained.
         Requires read access on each collection searched.
@@ -241,6 +260,7 @@ def register_tools(
 
         rankings: list[list[dict[str, Any]]] = []
         searched: list[tuple[str, str]] = []
+        redacting: dict[str, bool] = {}
         for name, data_class, model_name, dimension in plans:
             vector = vectors[(model_name, data_class)]
             try:
@@ -252,17 +272,34 @@ def register_tools(
             hits: list[dict[str, Any]] = []
             if not deny_all:
                 try:
-                    hits = await _text_hits(token, name, query, vector, limit, effective_filter)
+                    hits = await _text_hits(
+                        token, name, query, vector, reranker.depth(limit), effective_filter
+                    )
                 except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
                     logger.info(
                         "Search of collection '%s' failed: %s", name, exc.__class__.__name__
                     )
                     skip(name, ToolError(f"unavailable: collection '{name}'"), "unavailable")
                     continue
-            rankings.append([{**hit, "collection": name} for hit in _redacted(hits, redact)])
+            rankings.append(
+                [{**hit, "collection": name, "_class": data_class} for hit in hits]
+            )
+            redacting[name] = redact
             searched.append((name, data_class))
 
-        merged = retrieval.fuse_ranked(rankings, limit)
+        extra: dict[str, Any] = {}
+        merged: list[dict[str, Any]] | None = None
+        if reranker.enabled:
+            merged = await _rerank_by_class(query, rankings, limit)
+            extra["reranked"] = merged is not None
+        if merged is None:
+            merged = retrieval.fuse_ranked([r[:limit] for r in rankings], limit)
+        merged = [
+            {key: value for key, value in hit.items() if key != "_class"} for hit in merged
+        ]
+        merged = [
+            _redacted([hit], redacting[hit["collection"]])[0] for hit in merged
+        ]
         results = retrieval.shape_hits(merged, with_payload=True)
         for name, data_class in searched:
             count = sum(1 for hit in results if hit["collection"] == name)
@@ -272,6 +309,7 @@ def register_tools(
             "count": len(results),
             "collections": [name for name, _ in searched],
             "skipped": skipped,
+            **extra,
         }
 
     async def search_collection_by_keyword(
@@ -763,6 +801,28 @@ def register_tools(
         return {"results": results}
 
     # --------------------- helpers (scoped to closure) --------------------
+
+    async def _rerank_by_class(
+        query: str, rankings: list[list[dict[str, Any]]], limit: int
+    ) -> list[dict[str, Any]] | None:
+        """Rerank the candidates of several collections; ``None`` on any failure.
+
+        One request per data class, so no request carries text of a class
+        above the one it names; the scores of one reranker are comparable
+        across requests.
+        """
+        by_class: dict[str, list[dict[str, Any]]] = {}
+        for hits in rankings:
+            for hit in hits:
+                by_class.setdefault(hit["_class"], []).append(hit)
+        reranked: list[dict[str, Any]] = []
+        for data_class, hits in by_class.items():
+            best = await reranker.rerank(query, hits, top_k=limit, data_class=data_class)
+            if best is None:
+                return None
+            reranked.extend(best)
+        reranked.sort(key=lambda hit: -float(hit["rerank_score"]))
+        return reranked[:limit]
 
     async def _readable_collections(token: QdrantToken) -> list[str]:
         """The collections the caller may read, without the server's own."""

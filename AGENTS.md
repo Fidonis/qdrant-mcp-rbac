@@ -208,6 +208,7 @@ uv run pytest -q
 | `tests/test_hybrid.py` | Hybrid query (rights filter on every prefetch), dense fallback, class header, keyword search, full-text index only for global manage |
 | `tests/test_my_collections.py` | `search_my_collections`: readable collections only, rights per collection, models, refusals, skips, rank fusion |
 | `tests/test_read_document.py` | `read_document`: order, paging, refusal, rights in every filter; page citations on hits |
+| `tests/test_rerank.py` | Reranking: order, N candidates to K, class header per request, fallback on errors and bad answers, off by default |
 | `tests/test_role_source.py` | `OIDC_ROLE_SOURCE`, `OIDC_ROLE_CLIENTS`, the groups claim, `m` grants only for `*` |
 | `tests/test_scroll.py` | Point scrolling with payload filters |
 
@@ -301,6 +302,7 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
 | `OIDC_JWKS_CACHE_TTL` | How long the discovery document and JWKS are cached, in seconds (default: 3600) |
 | `OIDC_JWKS_URL` / `OIDC_DISCOVERY_URL` | Internal addresses of the signing keys or the discovery document; `iss` is still checked against `OIDC_ISSUER_URL` (default: none) |
 | `SEARCH_HYBRID` / `SEARCH_TEXT_FIELD` | Hybrid search in collections with the sparse vector `text-sparse` (default on) and the payload field of the chunk text (default `text`) |
+| `RERANK_MODEL` / `RERANK_API_URL` / `RERANK_API_KEY` / `RERANK_CANDIDATES` / `RERANK_TIMEOUT` | Optional reranking of the text searches through a `/rerank` route (off without a model) |
 | `RBAC_ADMIN_ROLE` | Role that bypasses ACL entirely (default: `qdrant-admin`) |
 | `RBAC_ACL_COLLECTION` | Collection holding the role → grant mapping (default: `_rbac_acl`) |
 | `RBAC_ACL_CACHE_TTL` | How long the role → grant mapping is cached, in seconds (default: 60) |
