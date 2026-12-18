@@ -25,12 +25,15 @@ qdrant-mcp-rbac/
 │   │   ├── acl.py          # AclResolver: role→grant mapping with TTL cache
 │   │   ├── jwt_builder.py  # QdrantJWTBuilder: derive scoped Qdrant JWTs
 │   │   ├── doc_filter.py   # Document-level policy filter building and merging
-│   │   └── identity.py     # Identity filter: points readable per person and group
+│   │   ├── identity.py     # Identity filter: points readable per person and group
+│   │   └── personal.py     # Personal collections: name per subject, owner field
 │   ├── mcp_app/
 │   │   ├── server.py       # FastMCP instance; Starlette app assembly
 │   │   ├── tools.py        # MCP tool definitions (data tools + admin tools)
+│   │   ├── documents.py    # Text embedded on the server: point ids, batches, class header
 │   │   ├── operations.json # Declared operations of catalog entry qdrant.collections
 │   │   ├── operations.py   # Loads them; checks every call against its input schema
+│   │   ├── personal.py     # Personal tools: own documents, export and erase by subject
 │   │   ├── access.py       # describe_access / check_access: the caller's own rights
 │   │   └── middleware.py   # ASGI auth middleware: validate token, derive JWT
 │   ├── qdrant/
@@ -41,6 +44,7 @@ qdrant-mcp-rbac/
 ├── tests/                  # pytest suite (sibling to src/)
 │   ├── conftest.py         # The whole app over MCP, with a fake Qdrant
 │   ├── fakes/oidc.py       # In-process OIDC issuer: RSA keypair, JWKS, token minting
+│   ├── fakes/embeddings.py # Bag-of-words embeddings endpoint for the documents module
 │   ├── test_access.py      # describe_access / check_access
 │   ├── test_doc_filter.py  # Unit tests for document-level filter building
 │   ├── test_facet.py       # Faceting (document inventory) tests
@@ -200,9 +204,12 @@ uv run pytest -q
 | `tests/test_jwt_builder.py` | Qdrant JWT minting: admin role, ACL grants, multi-grant merging |
 | `tests/test_middleware.py` | Auth middleware: missing token, `/health`, a person without grants |
 | `tests/test_oidc_validator.py` | OIDC validation: signature, expiry, audience, issuer, key rotation, algorithm confusion |
+| `tests/test_personal.py` | Personal collections: names, pieces, no generic tool or grant opens one, listings leave them out, the owner filter on every call, export and erase by subject audited |
+| `tests/test_documents_qdrant.py` | `upsert_documents` and personal collections against a real Qdrant (skipped without one) |
 | `tests/test_operations.py` | Declared operations: `tools/list` against `operations.json`, annotations, unchanged parameters, `invalid_input` refusals, every tool answering |
 | `tests/test_role_source.py` | `OIDC_ROLE_SOURCE`, `OIDC_ROLE_CLIENTS`, the groups claim, `m` grants only for `*` |
 | `tests/test_scroll.py` | Point scrolling with payload filters |
+| `tests/test_upsert_documents.py` | `upsert_documents`: embedding with the collection's model and class header, batches, refusals before anything is embedded |
 
 `tests/conftest.py` drives the whole app over MCP (JSON-RPC over HTTP) with the
 OIDC validation, the ACL mapping and Qdrant replaced by fixed answers.
@@ -303,6 +310,8 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
 | `RBAC_IDENTITY_USER_FIELD` / `RBAC_IDENTITY_USER_CLAIM` | Payload field listing the persons and the claim it is matched against (default: `acl_users`, `preferred_username`) |
 | `RBAC_IDENTITY_GROUP_FIELD` | Payload field listing the groups (default: `acl_groups`) |
 | `RBAC_IDENTITY_GROUP_DENYLIST` | Glob patterns of groups that never count |
+| `PERSONAL_EMBEDDING_MODEL` | Embedding model of new personal collections (empty: none is created) |
+| `PERSONAL_DATA_CLASS` | Data class of new personal collections (default: `personal`) |
 
 ---
 
@@ -320,4 +329,12 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
   `extra="forbid"`, and a stored `doc_policy` without the marker must keep the
   exact shape earlier releases and other writers of the ACL collection use (no
   `identity_filter` key).
+- **Personal collections are closed to everyone but their owner.**
+  `_require_access` refuses a personal collection name before the global manage
+  shortcut, `grant_access` refuses one, and `qdrant.collections.list_collection_names`
+  leaves them out, so no tool that takes a collection name or lists collections
+  reaches one. The personal tools use the service token and must keep the
+  `owner_sub` filter on every query, scroll, count and delete; only
+  `export_personal_data` and `erase_personal_data` (global manage, audited)
+  take another subject.
 - **Copyleft dependencies are not accepted.** The CI license-check workflow rejects runtime dependencies under GPL, LGPL, AGPL, EUPL, and similar licences; a package offering several licences passes when one of them is permissive. See `CONTRIBUTING.md` for the full list.

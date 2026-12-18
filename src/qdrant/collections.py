@@ -6,6 +6,8 @@ from typing import Any, cast
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import ExtendedPointId, Filter, PayloadSchemaType, PointStruct
 
+from auth.personal import is_personal
+
 
 async def search(
     client: AsyncQdrantClient,
@@ -128,5 +130,6 @@ async def get_info(client: AsyncQdrantClient, *, collection: str) -> dict[str, A
 
 
 async def list_collection_names(client: AsyncQdrantClient) -> list[str]:
+    """The collections Qdrant holds, without the personal ones (``auth/personal.py``)."""
     response = await client.get_collections()
-    return [c.name for c in response.collections]
+    return [c.name for c in response.collections if not is_personal(c.name)]
