@@ -19,7 +19,13 @@ import httpx
 import pytest
 from conftest import ADMIN_ROLE, McpClient, error_text, make_settings, structured
 from fakes.embeddings import Embeddings
-from qdrant_client.models import Distance, FieldCondition, Filter, MatchValue, VectorParams
+from qdrant_client.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    MatchValue,
+    VectorParams,
+)
 
 from auth.jwt_builder import mint_service_token
 from auth.models import OIDCClaims
@@ -179,7 +185,7 @@ async def test_only_the_owner_finds_their_documents(monkeypatch: pytest.MonkeyPa
         admin_own = structured(await mcp.call("list_personal_documents", {}))
     assert added["chunks"] > 3 and added["data_class"] == "personal"
     assert world["endpoint"].classes.count("personal") >= 4
-    assert [hit["payload"]["document_id"] for hit in own["results"]][0] == "note"
+    assert own["results"][0]["payload"]["document_id"] == "note"
     assert {d["document_id"] for d in listed["documents"]} == {"long", "note"}
     assert listed["data_class"] == "personal"
     texts = {d["document_id"]: d["text"] for d in exported["documents"]}
