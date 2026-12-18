@@ -16,7 +16,7 @@ The ACL itself is stored as points inside a dedicated Qdrant collection (`_rbac_
 
 ```
 qdrant-mcp-rbac/
-├── src/                    # FastMCP server (uv project, Python 3.11+)
+├── src/                    # FastMCP server (uv project, Python 3.12+)
 │   ├── main.py             # Entry point; uvicorn startup and logging config
 │   ├── config.py           # Pydantic Settings; all env-var configuration
 │   ├── auth/
@@ -25,28 +25,37 @@ qdrant-mcp-rbac/
 │   │   ├── acl.py          # AclResolver: role→grant mapping with TTL cache
 │   │   ├── jwt_builder.py  # QdrantJWTBuilder: derive scoped Qdrant JWTs
 │   │   ├── doc_filter.py   # Document-level policy filter building and merging
-│   │   └── identity.py     # Identity filter: points readable per person and group
+│   │   ├── identity.py     # Identity filter: points readable per person and group
+│   │   └── data_class.py   # Collection class and route class on the kit's data class scale
 │   ├── mcp_app/
 │   │   ├── server.py       # FastMCP instance; Starlette app assembly
 │   │   ├── tools.py        # MCP tool definitions (data tools + admin tools)
 │   │   ├── operations.json # Declared operations of catalog entry qdrant.collections
 │   │   ├── operations.py   # Loads them; checks every call against its input schema
 │   │   ├── access.py       # describe_access / check_access: the caller's own rights
-│   │   └── middleware.py   # ASGI auth middleware: validate token, derive JWT
+│   │   ├── middleware.py   # ASGI auth middleware: validate token, derive JWT
+│   │   ├── fence.py        # Retrieved text fenced as data, control tokens removed
+│   │   └── audit.py        # papaia.audit/1 rows through the kit's outbox writer
 │   ├── qdrant/
 │   │   ├── client.py       # Per-request JWT-scoped async client factory
 │   │   ├── collections.py  # Async wrappers for Qdrant collection operations
 │   │   └── meta.py         # Read/write helpers for _collection_meta
+│   ├── kit.lock            # Vendored papaia kit release and its SHA-256
+│   ├── vendor/papaia-kit/  # Its release wheel (path source in pyproject.toml)
 │   └── pyproject.toml      # uv project config; ruff, mypy, pytest settings
 ├── tests/                  # pytest suite (sibling to src/)
 │   ├── conftest.py         # The whole app over MCP, with a fake Qdrant
 │   ├── fakes/oidc.py       # In-process OIDC issuer: RSA keypair, JWKS, token minting
 │   ├── test_access.py      # describe_access / check_access
+│   ├── test_audit.py       # papaia.audit/1 rows: reads, refusals, grant and class changes
+│   ├── test_data_class.py  # Data class per collection against the route class
 │   ├── test_doc_filter.py  # Unit tests for document-level filter building
 │   ├── test_facet.py       # Faceting (document inventory) tests
+│   ├── test_fence.py       # Fenced results: marker per request, control tokens removed
 │   ├── test_identity.py    # Identity filter: filter, marker, tools
 │   ├── test_identity_qdrant.py # Identity filter against a real Qdrant (skipped without one)
 │   ├── test_jwt_builder.py # Qdrant JWT minting from OIDC claims and ACL grants
+│   ├── test_kit_lock.py    # kit.lock, the vendored wheel and uv.lock agree
 │   ├── test_middleware.py  # Auth middleware: who is admitted, tools without grants
 │   ├── test_oidc_validator.py # OIDC token validation against a fake JWKS
 │   ├── test_operations.py  # Declared operations: tools/list, input checks, the tools answer
@@ -99,7 +108,7 @@ Qdrant
 | Collection | Purpose |
 |---|---|
 | `_rbac_acl` | Role → collection grants; readable only with the service API key |
-| `_collection_meta` | Embedding model name per user collection |
+| `_collection_meta` | Embedding model and data class per user collection |
 
 ### Multi-role grant merging
 
@@ -177,7 +186,7 @@ uv run pytest -q
 - **Type checking**: mypy in strict mode (`--strict`); all public functions must carry explicit type annotations, including `-> None` return types
 - **Import style**: absolute imports throughout (`from auth.oidc import OIDCValidator`), not relative; ruff's I rule set enforces ordering
 - **YAML**: yamllint with the project `.yamllint` config
-- **Python version**: 3.11 minimum
+- **Python version**: 3.12 minimum (the papaia kit requires it)
 
 ---
 
@@ -193,11 +202,15 @@ uv run pytest -q
 | File | What it covers |
 |---|---|
 | `tests/test_access.py` | `describe_access` / `check_access`: rights per access level, global manage, no grants, unknown and system collections |
+| `tests/test_audit.py` | `papaia.audit/1` rows of reads, class refusals, grant and class changes; no query or content in the outbox |
+| `tests/test_data_class.py` | Collection and route class, refusal above the route class on every read tool, embedding header, collections without class, `set_collection_class` |
 | `tests/test_doc_filter.py` | Document-level filter building and policy merging |
 | `tests/test_facet.py` | Faceting (document inventory via Qdrant facets) |
+| `tests/test_fence.py` | Fence: marker per request, control tokens and markers inside documents, fence off |
 | `tests/test_identity.py` | Identity filter: filter building, denied groups, guarded fields, the marker and what earlier releases make of it, the tools over MCP |
 | `tests/test_identity_qdrant.py` | Identity filter against a real Qdrant: per-caller results of every read tool, indexes, refused writes and filters, stored markers |
 | `tests/test_jwt_builder.py` | Qdrant JWT minting: admin role, ACL grants, multi-grant merging |
+| `tests/test_kit_lock.py` | The vendored papaia kit: `kit.lock`, the wheel and `uv.lock` agree |
 | `tests/test_middleware.py` | Auth middleware: missing token, `/health`, a person without grants |
 | `tests/test_oidc_validator.py` | OIDC validation: signature, expiry, audience, issuer, key rotation, algorithm confusion |
 | `tests/test_operations.py` | Declared operations: `tools/list` against `operations.json`, annotations, unchanged parameters, `invalid_input` refusals, every tool answering |
@@ -303,6 +316,9 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
 | `RBAC_IDENTITY_USER_FIELD` / `RBAC_IDENTITY_USER_CLAIM` | Payload field listing the persons and the claim it is matched against (default: `acl_users`, `preferred_username`) |
 | `RBAC_IDENTITY_GROUP_FIELD` | Payload field listing the groups (default: `acl_groups`) |
 | `RBAC_IDENTITY_GROUP_DENYLIST` | Glob patterns of groups that never count |
+| `RBAC_DEFAULT_ROUTE_CLASS` / `RBAC_MAX_ROUTE_CLASS` | Route class without `X-Papaia-Route-Class`, and the highest a request may claim (default `internal`, `professional_secret`) |
+| `RBAC_FENCE_RESULTS` / `RBAC_FENCE_FIELDS` | Fence retrieved text (default on) and the text fields it wraps |
+| `AUDIT_OUTBOX_PATH` / `AUDIT_SOURCE` / `AUDIT_TLS_DIR` / `AUDIT_INGEST_URL` | `papaia.audit/1` outbox (none: no rows), source name (`mcp-qdrant`), certificate folder and ingest of `papaia-audit` |
 
 ---
 
@@ -320,4 +336,15 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
   `extra="forbid"`, and a stored `doc_policy` without the marker must keep the
   exact shape earlier releases and other writers of the ACL collection use (no
   `identity_filter` key).
+- **Data classes fail closed.** A collection's class comes from its
+  `_collection_meta` entry (missing: `internal`, unknown value: the highest
+  class); a route class off the scale counts as `public`. Every tool returning
+  stored content checks the class after the grant and before Qdrant or the
+  embedding endpoint is called, global manage included. A metadata read that
+  fails for any reason other than a missing collection or entry refuses the call.
+- **Audit rows carry identifiers only.** Never put a query, filter, vector,
+  payload or token into a `papaia.audit/1` row; recording never fails the call.
+- **The papaia kit is vendored.** `src/kit.lock` names the wheel under
+  `src/vendor/papaia-kit/` and its SHA-256; `tests/test_kit_lock.py` holds it to
+  `uv.lock`. Change the version only together with all three.
 - **Copyleft dependencies are not accepted.** The CI license-check workflow rejects runtime dependencies under GPL, LGPL, AGPL, EUPL, and similar licences; a package offering several licences passes when one of them is permissive. See `CONTRIBUTING.md` for the full list.

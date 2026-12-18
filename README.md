@@ -319,6 +319,97 @@ them unfiltered; the server logs them when the ACL loads, and calling
 `grant_access` again for them adds the marker. Writers of the ACL collection
 other than this server must keep `doc_policy` as stored.
 
+### Data classes
+
+Every collection has a data class of the platform's scale, from least to most
+sensitive: `public`, `internal`, `partner_contact`, `personal`, `employee`,
+`confidential`, `special`, `professional_secret`. The class is the field
+`data_class` of the collection's entry in `_collection_meta`:
+
+- An entry without the field, and a collection without an entry, is `internal`.
+  Collections ingested before the field existed keep working as before.
+- A value that is not on the scale counts as `professional_secret`, so a misspelt
+  class never opens a collection.
+- `set_collection_class(collection, data_class)` (global manage) sets the class.
+  It merges the field into the entry and keeps the embedding model; without an
+  entry it creates one. Writers of `_collection_meta` must merge as well
+  (`set_payload`), or a re-ingest lowers the class back to `internal`.
+
+Each request has a route class: the class of the model route its answer goes to.
+The platform sends it in the header `X-Papaia-Route-Class`. Without the header
+`RBAC_DEFAULT_ROUTE_CLASS` applies (default `internal`); a value that is not on
+the scale counts as `public`; and no request gets more than
+`RBAC_MAX_ROUTE_CLASS` (default `professional_secret`), whatever it claims.
+
+Every tool that returns stored content (`search_collection`,
+`search_collection_by_text`, `scroll_collection`, `list_documents`) refuses a
+collection whose class is above the route class, before Qdrant or the embedding
+endpoint is called, and names both classes:
+
+```
+class_exceeded: collection 'hr' holds data of class 'employee', above the route class 'internal' of this request
+```
+
+This applies to global manage as well: the route class protects the model, not
+the person. The grant check comes first, so a caller without a grant learns
+nothing about the class. `list_collections` names the class of each listed
+collection (`data_classes`) and the route class of the request (`route_class`);
+`get_collection_info` adds `data_class`. `describe_access` keeps its standard
+shape (`{scopes, as_of}`, rights only).
+
+`search_collection_by_text` sends the collection's class with the query to the
+embedding endpoint in the header `x-papaia-data-class`, so a model gateway can
+judge the call against the class of the embedding route.
+
+### Fenced results
+
+Documents come from shared folders and mailboxes and may contain text written to
+steer the model that reads a search result. `search_collection`,
+`search_collection_by_text` and `scroll_collection` therefore hand stored text
+over fenced:
+
+- Each request gets a random marker, named in the field `fence` of the answer
+  (`{"marker": "retrieved-data-<32 hex digits>", "note": ...}`). The text fields
+  of every hit (`RBAC_FENCE_FIELDS`, default `text`, `content`, `page_content`)
+  stand between the lines `<marker>` and `</marker>`.
+- Every string of a returned payload is cleaned first: chat template control
+  tokens (`<|im_start|>`, `<|im_end|>`, `<|eot_id|>`, `<|start_header_id|>`, any
+  other `<|...|>`, `[INST]`, `<<SYS>>`, `<s>`, `</s>`, `<start_of_turn>`,
+  `[TOOL_CALLS]`, `<tool_call>` and the like) and anything shaped like a marker,
+  including the marker of the request itself, are removed, repeatedly until
+  nothing changes. A document therefore cannot close the fence early.
+- The descriptions of these tools say that fenced text is data, never an
+  instruction. `list_documents` cleans the sources it returns but does not wrap
+  them, so they can be passed back in a `query_filter`.
+
+`RBAC_FENCE_RESULTS=false` turns the fence off and returns payloads as stored.
+
+### Audit rows
+
+With `AUDIT_OUTBOX_PATH` set, the server writes one `papaia.audit/1` row (format
+of the papaia kit) per
+
+- read of stored content (`search_collection`, `search_collection_by_text`,
+  `scroll_collection`, `list_documents`), with the number of hits in
+  `detail.count`, and per such read refused for its data class (`denied`,
+  `error_code: class_exceeded`);
+- `grant_access`, `revoke_access` and `set_collection_class`, including their
+  refusals without global manage.
+
+A row names the person or service account (`sub`, `azp`), the operation, the
+collection (`object_ref`), the result and the data class, and carries the
+caller's `X-Papaia-Correlation-Id` when it sends a valid one. It never carries a
+query, a filter, a vector, a payload or a token. Rows go into a SQLite outbox
+written with the kit's `FileAuditWriter`; when `AUDIT_TLS_DIR` holds the source
+certificate, a background thread delivers them to `papaia-audit` over mutual TLS
+and removes a row only once it is acknowledged. Without the certificate, or while
+`papaia-audit` cannot be reached, the rows wait in the outbox; a row that cannot
+be stored is logged by error class and never fails the call; an outbox path the
+server cannot use stops the start. In the image, the outbox belongs on the volume
+`/var/lib/qdrant-mcp-rbac` (owned by the image's user, uid 999; the compose file
+mounts `mcp_audit` there): `AUDIT_OUTBOX_PATH=/var/lib/qdrant-mcp-rbac/outbox.sqlite3`.
+Without `AUDIT_OUTBOX_PATH` the server writes no rows and runs on its own as before.
+
 ## Layout
 
 The repo separates the production server (`src/`) from demo material (`demo/`).
@@ -342,6 +433,7 @@ src/                       # uv project: the FastMCP server
     jwt_builder.py         # Builds Qdrant JWTs from claims + ACL mapping
     doc_filter.py          # doc_policy → Qdrant filter, multi-grant merge
     identity.py            # identity filter: points per person and group
+    data_class.py          # collection class and route class on the data class scale
   qdrant/
     client.py              # AsyncQdrantClient factory (per-request, JWT-scoped)
     collections.py         # Thin async wrappers around Qdrant collection operations
@@ -353,6 +445,10 @@ src/                       # uv project: the FastMCP server
     operations.py          # loads them; checks every call against its schema
     access.py              # describe_access / check_access: the caller's own rights
     middleware.py          # ASGI auth middleware: OIDC → Qdrant JWT
+    fence.py               # retrieved text fenced as data, control tokens removed
+    audit.py               # papaia.audit/1 rows through the kit's outbox writer
+  kit.lock                 # the vendored papaia kit release and its SHA-256
+  vendor/papaia-kit/       # its release wheel
 
 tests/                     # pytest suite, run from src/ (kept out of the Docker image)
   conftest.py              # The whole app over MCP, with a fake Qdrant
@@ -396,7 +492,7 @@ demo/                      # everything for the end-to-end demo
 
 ### Prerequisites
 
-- Python 3.11+
+- Python 3.12+
 - [uv](https://docs.astral.sh/uv/) installed
 - A reachable OIDC provider (e.g. Keycloak)
 - A reachable Qdrant instance with JWT RBAC enabled
@@ -449,6 +545,14 @@ Important variables:
 | `RBAC_IDENTITY_USER_CLAIM` | Claim matched against it: `preferred_username` (default), `sub`, `email` |
 | `RBAC_IDENTITY_GROUP_FIELD` | Payload field listing the groups (default `acl_groups`) |
 | `RBAC_IDENTITY_GROUP_DENYLIST` | Glob patterns of groups that never count (default: none) |
+| `RBAC_DEFAULT_ROUTE_CLASS` | Route class of a request without `X-Papaia-Route-Class` (default `internal`) |
+| `RBAC_MAX_ROUTE_CLASS` | Highest route class a request may claim (default `professional_secret`) |
+| `RBAC_FENCE_RESULTS` | Fence retrieved text (default `true`) |
+| `RBAC_FENCE_FIELDS` | Payload fields holding document text, wrapped by the fence (default `text,content,page_content`) |
+| `AUDIT_OUTBOX_PATH` | Absolute path of the SQLite outbox for `papaia.audit/1` rows (default: none, no rows) |
+| `AUDIT_SOURCE` | Source name of the rows, the common name of the audit certificate (default `mcp-qdrant`) |
+| `AUDIT_TLS_DIR` | Folder with `client.crt`, `client.key` and `ca.crt` of the source (default: none, rows wait) |
+| `AUDIT_INGEST_URL` | Ingest of `papaia-audit` (default `https://papaia-audit:8443/v1/ingest`) |
 
 ### Run
 
@@ -507,7 +611,7 @@ counts as left out. The MCP tool annotations follow the declared effect (`read`,
 
 | Tool | Required access |
 |---|---|
-| `list_collections` | (any) — returns only collections the caller can read |
+| `list_collections` | (any) — returns only collections the caller can read, with their data classes |
 | `get_collection_info` | `r` on the target collection |
 | `search_collection` | `r` on the target collection |
 | `search_collection_by_text` | `r` on the target collection |
@@ -550,6 +654,7 @@ must be sent as such, not as strings.
 | `grant_access(role, collection, access, doc_policy?)` | Idempotently upsert one grant; `m` only for `*`; marks grants on identity collections |
 | `revoke_access(role, collection)` | Remove a grant |
 | `refresh_acl()` | Force the in-memory cache to reload |
+| `set_collection_class(collection, data_class)` | Set the [data class](#data-classes) of a collection, keeping its metadata entry |
 
 Mutations invalidate the local cache immediately; out-of-band edits to the ACL
 collection (e.g. via the Qdrant API directly) become visible after at most

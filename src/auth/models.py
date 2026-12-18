@@ -20,6 +20,8 @@ class OIDCClaims(BaseModel):
     """Subset of OIDC token claims relevant to authorization decisions."""
 
     sub: str
+    # Authorized party: the client the token was issued to (audit rows only).
+    azp: str | None = None
     email: str | None = None
     email_verified: bool = False
     preferred_username: str | None = None
