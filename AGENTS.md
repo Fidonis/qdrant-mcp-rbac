@@ -32,6 +32,7 @@ qdrant-mcp-rbac/
 │   │   ├── operations.json # Declared operations of catalog entry qdrant.collections
 │   │   ├── operations.py   # Loads them; checks every call against its input schema
 │   │   ├── access.py       # describe_access / check_access: the caller's own rights
+│   │   ├── audit_ref.py    # Reversible object ids of audit rows (grants, collections)
 │   │   └── middleware.py   # ASGI auth middleware: validate token, derive JWT
 │   ├── qdrant/
 │   │   ├── client.py       # Per-request JWT-scoped async client factory
@@ -192,6 +193,7 @@ uv run pytest -q
 
 | File | What it covers |
 |---|---|
+| `tests/test_audit_ref.py` | Object ids of audit rows: reversible encoding of holders and collections, length fallback |
 | `tests/test_access.py` | `describe_access` / `check_access`: rights per access level, global manage, no grants, unknown and system collections |
 | `tests/test_doc_filter.py` | Document-level filter building and policy merging |
 | `tests/test_facet.py` | Faceting (document inventory via Qdrant facets) |
