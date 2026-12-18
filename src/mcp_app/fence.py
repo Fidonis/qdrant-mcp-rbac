@@ -39,7 +39,7 @@ _CONTROL_TOKENS = re.compile(
     r"|<<\s*/?\s*SYS\s*>>"
     r"|</?s>"
     r"|</?(?:start_of_turn|end_of_turn|bos|eos|pad|unk)>"
-    r"|</?(?:tool_call|tool_response|think|system|assistant|user)>",
+    r"|</?(?:tool_call|tool_response|think)>",
     re.IGNORECASE,
 )
 # Anything shaped like a marker of this fence, with or without angle brackets.
