@@ -21,8 +21,8 @@ def pdf(text: str) -> bytes:
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-        b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+         b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"),
         b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     ]
@@ -49,49 +49,55 @@ def _zip(parts: list[tuple[str, str]], *, stored_first: bool = False) -> bytes:
     return buffer.getvalue()
 
 
+_CONTENT_TYPES = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    '<Default Extension="rels" '
+    'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+    '<Default Extension="xml" ContentType="application/xml"/>'
+    '<Override PartName="/word/document.xml" ContentType="application/'
+    'vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+    "</Types>"
+)
+_RELS = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/'
+    '2006/relationships/officeDocument" Target="word/document.xml"/>'
+    "</Relationships>"
+)
+_MANIFEST = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"'
+    ' manifest:version="1.2">'
+    f'<manifest:file-entry manifest:full-path="/" manifest:media-type="{ODT}"/>'
+    '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
+    "</manifest:manifest>"
+)
+
+
 def docx(text: str) -> bytes:
     """A word processing document (Office Open XML) with one paragraph."""
-    return _zip([
-        ("[Content_Types].xml",
-         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-         '<Default Extension="rels" '
-         'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-         '<Default Extension="xml" ContentType="application/xml"/>'
-         '<Override PartName="/word/document.xml" ContentType="application/'
-         'vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
-         "</Types>"),
-        ("_rels/.rels",
-         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-         '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/'
-         '2006/relationships/officeDocument" Target="word/document.xml"/>'
-         "</Relationships>"),
-        ("word/document.xml",
-         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-         '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-         f"<w:body><w:p><w:r><w:t>{escape(text)}</w:t></w:r></w:p></w:body></w:document>"),
-    ])
+    document = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body><w:p><w:r><w:t>{escape(text)}</w:t></w:r></w:p></w:body></w:document>"
+    )
+    return _zip([("[Content_Types].xml", _CONTENT_TYPES), ("_rels/.rels", _RELS),
+                 ("word/document.xml", document)])
 
 
 def odt(text: str) -> bytes:
     """An OpenDocument text with one paragraph; ``mimetype`` first and stored."""
-    return _zip([
-        ("mimetype", ODT),
-        ("META-INF/manifest.xml",
-         '<?xml version="1.0" encoding="UTF-8"?>'
-         '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"'
-         ' manifest:version="1.2">'
-         f'<manifest:file-entry manifest:full-path="/" manifest:media-type="{ODT}"/>'
-         '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
-         "</manifest:manifest>"),
-        ("content.xml",
-         '<?xml version="1.0" encoding="UTF-8"?>'
-         '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"'
-         ' xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2">'
-         f"<office:body><office:text><text:p>{escape(text)}</text:p></office:text></office:body>"
-         "</office:document-content>"),
-    ], stored_first=True)
+    content = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"'
+        ' xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2">'
+        f"<office:body><office:text><text:p>{escape(text)}</text:p></office:text></office:body>"
+        "</office:document-content>"
+    )
+    return _zip([("mimetype", ODT), ("META-INF/manifest.xml", _MANIFEST),
+                 ("content.xml", content)], stored_first=True)
 
 
 BUILDERS = {PDF: pdf, DOCX: docx, ODT: odt,
