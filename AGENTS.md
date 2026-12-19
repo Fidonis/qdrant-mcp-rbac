@@ -210,10 +210,10 @@ uv run pytest -q
 | `tests/test_middleware.py` | Auth middleware: missing token, `/health`, a person without grants |
 | `tests/test_oidc_validator.py` | OIDC validation: signature, expiry, audience, issuer, key rotation, algorithm confusion |
 | `tests/test_personal.py` | Personal collections: names, pieces, no generic tool or grant opens one, listings leave them out, the owner filter on every call, export and erase by subject audited |
-| `tests/test_documents_qdrant.py` | `upsert_documents` and personal collections against a real Qdrant (skipped without one) |
+| `tests/test_documents_qdrant.py` | `upsert_documents` and personal collections against a real Qdrant, including `search_my_collections` finding only the caller's own personal documents (skipped without one) |
 | `tests/test_operations.py` | Declared operations: `tools/list` against `operations.json`, annotations, unchanged parameters, `invalid_input` refusals, every tool answering |
 | `tests/test_hybrid.py` | Hybrid query (rights filter on every prefetch), dense fallback, class header, keyword search, full-text index only for global manage |
-| `tests/test_my_collections.py` | `search_my_collections`: readable collections only, rights per collection, models, refusals, skips, rank fusion |
+| `tests/test_my_collections.py` | `search_my_collections`: readable collections only, rights per collection, models, refusals, skips, rank fusion, the caller's own personal collection (owner filter, `personal` marker, skipped above the route class) |
 | `tests/test_read_document.py` | `read_document`: order, paging, refusal, rights in every filter; page citations on hits |
 | `tests/test_rerank.py` | Reranking: order, N candidates to K, class header per request, fallback on errors and bad answers, off by default |
 | `tests/test_role_source.py` | `OIDC_ROLE_SOURCE`, `OIDC_ROLE_CLIENTS`, the groups claim, `m` grants only for `*` |

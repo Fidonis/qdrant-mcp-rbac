@@ -340,7 +340,9 @@ collection named after the token subject: `personal-<SHA-256 of sub, hex>`.
 - **Fixed identity filter.** Every point carries `owner_sub` (the subject), and
   every query, scroll, count and delete of the personal tools filters on the
   caller's `sub` as well. The tools take no collection name: it follows from
-  the validated token only. `owner_sub` is not returned.
+  the validated token only. `owner_sub` is not returned. The same holds for
+  `search_my_collections`, which searches the caller's own personal collection
+  next to the shared ones (described with `search_my_collections` below).
 - **No grant opens it.** Every tool that names a collection refuses a personal
   one for every caller, global manage and `RBAC_ADMIN_ROLE` included
   (`forbidden: '<name>' is a personal collection; ...`), before Qdrant is
@@ -386,7 +388,8 @@ with global manage they can be found with `scroll_collection` and a filter on
 `acl_users`.
 
 These guarantees hold for everything that goes through this server: the
-personal tools filter on the owner, no other tool and no grant reaches a
+personal tools and `search_my_collections` filter on the owner, no other tool
+and no grant reaches a
 personal collection, and grants naming one that were written into the ACL
 collection directly are skipped when it loads. Whoever holds Qdrant's service
 API key reads Qdrant directly and is outside them; the `_collection_meta` entry
@@ -655,6 +658,18 @@ keeps its own `score` and names its `collection`. The answer lists the searched
 `collections` and the `skipped` ones with a reason (`no_embedding_model`,
 `vector_size_mismatch`, `unavailable`), so an empty result can be explained.
 A named collection that cannot be searched is refused with that reason instead.
+
+Without `collections`, the caller's own personal collection is searched as well,
+while personal collections are set up (`PERSONAL_EMBEDDING_MODEL`) and the
+collection exists. Its name follows from the validated `sub` only, so no caller
+(global manage and `RBAC_ADMIN_ROLE` included) reaches another person's; it is
+read with the service token under the fixed filter `owner_sub == sub`, and
+`owner_sub` is not returned. Its hits carry `personal: true`, and its name is
+listed in `collections`. Its query is embedded with the class of the personal
+collection (`PERSONAL_DATA_CLASS`), after the class check: when the route class
+of the request does not allow that class (`class_exceeded`), the personal
+collection is not searched and is listed in `skipped` with `personal: true`. It
+cannot be named in `collections` (refused like every personal name).
 
 `search_collection_by_keyword` finds chunks whose payload field `text`
 (`SEARCH_TEXT_FIELD`) contains the query exactly, under the same rights

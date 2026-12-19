@@ -93,6 +93,53 @@ def owner_filter(sub: str, *more: FieldCondition) -> Filter:
     return Filter(must=[_is(OWNER_FIELD, sub), *more])
 
 
+async def collection_state(
+    service_client: Client, meta_collection: str, name: str
+) -> tuple[bool, dict[str, Any] | None]:
+    """Whether the personal collection ``name`` exists, and its metadata entry.
+
+    A collection without an entry is read all the same; the next document
+    writes the entry.
+    """
+    async with service_client() as client:
+        if not await client.collection_exists(name):
+            return False, None
+        return True, await qmeta.read_meta(
+            client, meta_collection=meta_collection, collection_name=name
+        )
+
+
+def embedding_model(meta: dict[str, Any] | None, settings: Settings) -> str:
+    """The model a personal collection was embedded with (the setting without an entry)."""
+    model = (meta or {}).get("embedding_model") or settings.personal_embedding_model
+    if not isinstance(model, str) or not model:
+        raise ToolError("your personal collection has no embedding model recorded")
+    return model
+
+
+async def own_hits(
+    client: AsyncQdrantClient, name: str, sub: str, vector: list[float], limit: int
+) -> list[dict[str, Any]]:
+    """The best ``limit`` pieces of ``sub``'s own documents in ``name``.
+
+    The one query of a personal collection by vector: ``owner_sub == sub`` is
+    always part of the filter and never part of the answer. Used by
+    ``search_personal_documents`` and by ``search_my_collections``.
+    """
+    response = await client.query_points(
+        collection_name=name,
+        query=vector,
+        query_filter=owner_filter(sub),
+        limit=limit,
+        with_payload=True,
+    )
+    return [
+        {"id": p.id, "score": p.score, "payload": _without_owner(p.payload),
+         "version": getattr(p, "version", None)}
+        for p in response.points
+    ]  # fmt: skip
+
+
 def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
     """The personal tools, ready for ``declared_tool``."""
     settings = hooks.settings
@@ -222,9 +269,7 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
         if not exists:
             return {**hooks.fenced([]), "count": 0}
         data_class = await hooks.guard_class(name, operation)
-        model = (meta or {}).get("embedding_model") or settings.personal_embedding_model
-        if not isinstance(model, str) or not model:
-            raise ToolError("your personal collection has no embedding model recorded")
+        model = embedding_model(meta, settings)
         (vector,) = await docs.embed_texts(
             [query], url=settings.embedding_api_url, api_key=settings.embedding_api_key,
             model=model, data_class=data_class,
@@ -232,17 +277,8 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
 
         async def run() -> tuple[dict[str, Any], int]:
             async with hooks.service_client() as client:
-                response = await client.query_points(
-                    collection_name=name,
-                    query=vector,
-                    query_filter=owner_filter(sub),
-                    limit=limit,
-                    with_payload=True,
-                )
-            hits = [
-                {"id": p.id, "score": p.score, "payload": _without_owner(p.payload)}
-                for p in response.points
-            ]
+                found = await own_hits(client, name, sub, vector, limit)
+            hits = [{key: hit[key] for key in ("id", "score", "payload")} for hit in found]
             return {**hooks.fenced(hits), "count": len(hits)}, len(hits)
 
         return await hooks.audited_read(operation, name, data_class, run)
@@ -342,17 +378,7 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
             raise
 
     async def _state(name: str) -> tuple[bool, dict[str, Any] | None]:
-        """Whether the personal collection exists, and its metadata entry.
-
-        A collection without an entry is read all the same; the next document
-        writes the entry.
-        """
-        async with hooks.service_client() as client:
-            if not await client.collection_exists(name):
-                return False, None
-            return True, await qmeta.read_meta(
-                client, meta_collection=meta_collection, collection_name=name
-            )
+        return await collection_state(hooks.service_client, meta_collection, name)
 
     async def _create(
         client: AsyncQdrantClient, name: str, *, size: int, model: str, data_class: str

@@ -236,3 +236,52 @@ async def test_replace_delete_export_and_erase(monkeypatch: pytest.MonkeyPatch) 
     assert await _count(world, mine) == -1
     assert meta_left == []
     assert empty["documents"] == []
+
+
+async def test_search_my_collections_finds_only_ones_own_personal_documents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _world(monkeypatch, **PERSONAL) as world:
+        mcp, caller, run = world["mcp"], world["caller"], world["collection"][-8:]
+        alice, bob = f"alice-{run}", f"bob-{run}"
+        alices = collection_for(alice)
+        world["cleanup"].update({alices, collection_for(bob)})
+        for role, access in (("writer", "rw"), ("staff", "r")):
+            structured(await mcp.call("grant_access", {
+                "role": role, "collection": world["collection"], "access": access}))
+        caller.be("wanda", ["writer"])
+        structured(await mcp.call("upsert_documents", {
+            "collection": world["collection"],
+            "documents": [{"id": 1, "text": "zeta shared handbook"}],
+        }))
+        caller.be(alice, ["staff"])
+        structured(await mcp.call("add_personal_document", {
+            "text": "zeta zeta, the private note of alice", "document_id": "a1"}))
+        caller.be(bob, ["staff"])
+        structured(await mcp.call("add_personal_document", {
+            "text": "zeta of bob", "document_id": "b1"}))
+
+        query = {"query": "zeta note", "limit": 50}
+        caller.be(alice, ["staff"])
+        as_alice = structured(await mcp.call("search_my_collections", query))
+        caller.be(bob, ["staff"])
+        as_bob = structured(await mcp.call("search_my_collections", query))
+        caller.be("root", [ADMIN_ROLE])
+        as_admin = structured(await mcp.call("search_my_collections", query))
+        named = await mcp.call("search_my_collections", {**query, "collections": [alices]})
+
+    def texts(answer: dict[str, Any], personal: bool) -> set[str]:
+        return {hit["payload"]["text"] for hit in answer["results"]
+                if bool(hit.get("personal")) is personal}
+
+    assert texts(as_alice, True) == {"zeta zeta, the private note of alice"}
+    assert texts(as_alice, False) == {"zeta shared handbook"}
+    assert as_alice["collections"] == [alices, world["collection"]]
+    assert texts(as_bob, True) == {"zeta of bob"}
+    assert texts(as_admin, True) == set()
+    assert texts(as_admin, False) == {"zeta shared handbook"}
+    assert alices not in as_bob["collections"] + as_admin["collections"]
+    for answer in (as_alice, as_bob, as_admin):
+        assert all("owner_sub" not in hit["payload"] for hit in answer["results"])
+        assert answer["skipped"] == []
+    assert "is a personal collection" in error_text(named)

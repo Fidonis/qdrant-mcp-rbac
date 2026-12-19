@@ -38,7 +38,7 @@ from auth.models import (
     QdrantToken,
     access_satisfies,
 )
-from auth.personal import is_personal
+from auth.personal import collection_for, is_personal
 from config import Settings
 from qdrant import collections as qcoll
 from qdrant import meta as qmeta
@@ -205,7 +205,9 @@ def register_tools(
         and each names its ``collection``. ``collections`` in the
         answer lists what was searched, ``skipped`` what was not and why (for
         example ``no_embedding_model``), so an empty result can be explained.
-        Requires read access on each collection searched.
+        Without ``collections`` your own personal collection is searched as
+        well (only yours, with only your documents); its hits carry
+        ``personal: true``. Requires read access on each collection searched.
         """
         operation = "search_my_collections"
         if not query.strip():
@@ -224,7 +226,7 @@ def register_tools(
                 if token.has_global_manage and name not in readable:
                     raise ToolError(f"not_found: collection '{name}' does not exist")
 
-        skipped: list[dict[str, str]] = []
+        skipped: list[dict[str, Any]] = []
 
         def skip(name: str, exc: ToolError, default: str) -> None:
             if explicit:
@@ -233,8 +235,46 @@ def register_tools(
             reason = prefix if re.fullmatch(r"[a-z_]{1,40}", prefix) else default
             skipped.append({"collection": name, "reason": reason})
 
+        # The caller's own personal collection, searched only when no
+        # collection is named (it cannot be named: _require_access refuses it).
+        own = None if explicit else _own_personal_collection()
+        if own is not None:
+            try:
+                exists, _ = await personal.collection_state(
+                    lambda: qdrant_client(qdrant_url, service_token_factory()),
+                    meta_collection,
+                    own[0],
+                )
+            except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+                logger.info("Could not read the personal collection: %s",
+                            exc.__class__.__name__)  # fmt: skip
+                skipped.append({"collection": own[0], "reason": "unavailable",
+                                "personal": True})  # fmt: skip
+                exists = False
+            if not exists:
+                own = None
+
         # (collection, data class, embedding model, vector size)
         plans: list[tuple[str, str, str, int | None]] = []
+        if own is not None:
+            name = own[0]
+            try:
+                # 0.6.0 refuses it here (class_exceeded) when the route class
+                # of the request is below the class of the personal collection,
+                # before its query is embedded with that class.
+                data_class = await _guard_class(name, operation)
+                meta = await _read_meta(name)
+                model_name = personal.embedding_model(meta, settings)
+            except ToolError as exc:
+                skip(name, exc, "unavailable")
+                skipped[-1]["personal"] = True
+                own = None
+            else:
+                dimension = (meta or {}).get("vector_dimension")
+                plans.append((
+                    name, data_class, model_name,
+                    dimension if isinstance(dimension, int) else None,
+                ))  # fmt: skip
         for name in targets:
             try:
                 data_class = await _guard_class(name, operation)
@@ -263,10 +303,32 @@ def register_tools(
         redacting: dict[str, bool] = {}
         for name, data_class, model_name, dimension in plans:
             vector = vectors[(model_name, data_class)]
+            mine = own is not None and name == own[0]
             try:
                 _check_dimension(name, model_name, dimension, vector)
             except ToolError as exc:
                 skip(name, ToolError(f"vector_size_mismatch: {exc}"), "vector_size_mismatch")
+                if mine:
+                    skipped[-1]["personal"] = True
+                continue
+            if mine and own is not None:
+                try:
+                    async with qdrant_client(qdrant_url, service_token_factory()) as client:
+                        own_found = await personal.own_hits(
+                            client, name, own[1], vector, reranker.depth(limit)
+                        )
+                except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+                    logger.info("Search of the personal collection failed: %s",
+                                exc.__class__.__name__)  # fmt: skip
+                    skipped.append({"collection": name, "reason": "unavailable",
+                                    "personal": True})  # fmt: skip
+                    continue
+                rankings.append([
+                    {**hit, "collection": name, "personal": True, "_class": data_class}
+                    for hit in own_found
+                ])  # fmt: skip
+                redacting[name] = False
+                searched.append((name, data_class))
                 continue
             effective_filter, deny_all, redact = await _read_filter(token, name, None)
             hits: list[dict[str, Any]] = []
@@ -939,6 +1001,21 @@ def register_tools(
             reranked.extend(best)
         reranked.sort(key=lambda hit: -float(hit["rerank_score"]))
         return reranked[:limit]
+
+    def _own_personal_collection() -> tuple[str, str] | None:
+        """``(collection, sub)`` of the caller's own personal collection.
+
+        Only while personal collections are set up (``PERSONAL_EMBEDDING_MODEL``)
+        and only for a token with a subject. The name follows from the
+        validated ``sub`` alone, never from an argument, so no caller (global
+        manage and the admin role included) reaches another person's.
+        """
+        if not settings.personal_embedding_model:
+            return None
+        sub = _require_claims().sub
+        if not sub.strip():
+            return None
+        return collection_for(sub), sub
 
     async def _readable_collections(token: QdrantToken) -> list[str]:
         """The collections the caller may read, without the server's own."""
