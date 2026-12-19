@@ -583,7 +583,11 @@ of the papaia kit) per
   such read refused for its grant or its data class (`denied`,
   `error_code: forbidden` / `class_exceeded`);
 - `grant_access`, `revoke_access` and `set_collection_class`, including their
-  refusals without global manage.
+  refusals without global manage;
+- refusal of any other tool for the caller's grants (`denied`,
+  `error_code: forbidden`): `get_collection_info`, `upsert_points`,
+  `delete_points`, `upsert_documents`, `list_acl`, `refresh_acl` and the
+  personal tools of another subject. No tool refuses a call without a row.
 
 A row names the person or service account (`sub`, `azp`), the operation, the
 collection or grant (`object_ref`), the result and the data class, and carries the

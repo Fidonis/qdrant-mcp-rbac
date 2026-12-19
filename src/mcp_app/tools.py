@@ -155,7 +155,7 @@ def register_tools(
     async def get_collection_info(collection: str) -> dict[str, Any]:
         """Return metadata for a single collection, with its data class. Requires
         read access."""
-        token = _require_access(collection, "r")
+        token = await _require_read(collection, "get_collection_info")
         async with qdrant_client(qdrant_url, token.token) as client:
             info = await qcoll.get_info(client, collection=collection)
         return {**info, "data_class": collection_class(await _read_meta(collection))}
@@ -648,7 +648,7 @@ def register_tools(
                 "invalid point format: each point requires 'id' and 'vector', "
                 "optionally 'payload'"
             ) from None
-        token = _require_access(collection, "rw")
+        token = await _require_write(collection, "upsert_points")
         _refuse_identity_write(token, collection)
         async with qdrant_client(qdrant_url, token.token) as client:
             return await qcoll.upsert(client, collection=collection, points=structs)
@@ -663,7 +663,7 @@ def register_tools(
                 f"the system collection '{collection}' must not be modified "
                 "through this tool"
             )
-        token = _require_access(collection, "rw")
+        token = await _require_write(collection, "delete_points", "delete")
         _refuse_identity_write(token, collection)
         async with qdrant_client(qdrant_url, token.token) as client:
             return await qcoll.delete(
@@ -733,7 +733,7 @@ def register_tools(
         name, ``group:<path>`` or ``user:<sub>``. Every entry names its
         ``holder_type`` (``role``, ``group`` or ``user``).
         """
-        token = _require_admin()
+        token = await _require_admin_audited("list_acl", "read", None, None)
         flt: Filter | None = None
         if role is not None:
             flt = Filter(
@@ -981,7 +981,7 @@ def register_tools(
 
     async def refresh_acl() -> dict[str, Any]:
         """Force a reload of the in-memory ACL cache. Admin only."""
-        _require_admin()
+        await _require_admin_audited("refresh_acl", "read", None, None)
         await resolver.invalidate()
         return {"status": "invalidated"}
 
@@ -1018,12 +1018,14 @@ def register_tools(
 
     # --------------------- helpers (scoped to closure) --------------------
 
-    async def _require_write(collection: str, operation: str) -> QdrantToken:
+    async def _require_write(
+        collection: str, operation: str, effect: Effect = "write"
+    ) -> QdrantToken:
         """``rw`` on ``collection``; a refusal leaves an audit row."""
         try:
             return _require_access(collection, "rw")
         except ToolError:
-            await _audit(operation, "write", "denied", ref=_collection_ref(collection),
+            await _audit(operation, effect, "denied", ref=_collection_ref(collection),
                          error_code="forbidden")  # fmt: skip
             raise
 
@@ -1271,20 +1273,21 @@ def register_tools(
         return audit_ref.grant_ref(role, collection)
 
     async def _require_admin_audited(
-        operation: str, effect: Effect, role: str | None, collection: str
+        operation: str, effect: Effect, role: str | None, collection: str | None
     ) -> QdrantToken:
         """``_require_admin`` that leaves a row when it refuses.
 
-        ``role`` names the grant asked for; without it the object is the collection.
+        ``role`` names the grant asked for; without it the object is the
+        collection, and without either the row has no object.
         """
         try:
             return _require_admin()
         except ToolError:
-            ref = (
-                _grant_ref(role, collection)
-                if role is not None
-                else _collection_ref(collection)
-            )
+            ref = None
+            if role is not None:
+                ref = _grant_ref(role, collection or "*")
+            elif collection is not None:
+                ref = _collection_ref(collection)
             await _audit(operation, effect, "denied", ref=ref, error_code="forbidden")
             raise
 

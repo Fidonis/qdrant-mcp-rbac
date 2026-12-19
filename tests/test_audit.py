@@ -192,6 +192,38 @@ async def test_refused_admin_call_leaves_a_denied_row(mcp_client: Any, tmp_path:
     ]
 
 
+async def test_every_refused_tool_call_leaves_a_denied_row(
+    mcp_client: Any, tmp_path: Path
+) -> None:
+    outbox = tmp_path / "outbox.sqlite3"
+    readers = {"team": [CollectionAccess(collection="c", access="r")]}
+    calls: list[tuple[str, dict[str, Any]]] = [
+        ("get_collection_info", {"collection": "x"}),
+        ("upsert_points", {"collection": "c", "points": [{"id": 1, "vector": [0.1]}]}),
+        ("delete_points", {"collection": "c", "point_ids": [1]}),
+        ("list_acl", {}),
+        ("refresh_acl", {}),
+        ("revoke_access", {"role": "team", "collection": "c"}),
+    ]
+    async with mcp_client(["team"], readers, ["c", "x"],
+                          settings={"audit_outbox_path": str(outbox)}) as (mcp, qdrant):
+        for name, arguments in calls:
+            assert error_text(await mcp.call(name, arguments)).startswith("forbidden"), name
+    assert not qdrant.called("upsert") and not qdrant.called("delete")
+    rows = _rows(outbox)
+    for row in rows:
+        validate_event(row)
+    assert [(r["operation"], r["effect"], r["result"], r["error_code"], r.get("object_ref"))
+            for r in rows] == [
+        ("get_collection_info", "read", "denied", "forbidden", {"type": "collection", "id": "x"}),
+        ("upsert_points", "write", "denied", "forbidden", {"type": "collection", "id": "c"}),
+        ("delete_points", "delete", "denied", "forbidden", {"type": "collection", "id": "c"}),
+        ("list_acl", "read", "denied", "forbidden", None),
+        ("refresh_acl", "read", "denied", "forbidden", None),
+        ("revoke_access", "delete", "denied", "forbidden", {"type": "acl_grant", "id": "team/c"}),
+    ]
+
+
 async def test_read_without_grant_leaves_a_denied_row(mcp_client: Any, tmp_path: Path) -> None:
     outbox = tmp_path / "outbox.sqlite3"
     async with mcp_client(["team"], {}, ["c"],
