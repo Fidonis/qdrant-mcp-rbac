@@ -9,38 +9,22 @@ collection in ``x-papaia-data-class``, so the model gateway can judge it.
 from __future__ import annotations
 
 import logging
-import re
 import uuid
-from collections.abc import Mapping
-from typing import Any
 
 import httpx
 from fastmcp.exceptions import ToolError
 
+from auth.data_class import EMBEDDING_CLASS_HEADER
+
 logger = logging.getLogger(__name__)
 
-# Sent with every embedding request (same header as the text search).
-CLASS_HEADER = "x-papaia-data-class"
+# Sent with every embedding request (the one constant of auth.data_class).
+CLASS_HEADER = EMBEDDING_CLASS_HEADER
 # Payload field holding the embedded text, as in the ingest contract.
 TEXT_FIELD = "text"
-DEFAULT_CLASS = "internal"
-# A class value that is no class name counts as the highest class, so a
-# misspelt class never lowers what the gateway is told.
-HIGHEST_CLASS = "professional_secret"
-CLASS_NAME = re.compile(r"[a-z][a-z_]{0,63}")
 # Inputs per embedding request; a long document is sent in several requests.
 EMBEDDING_BATCH = 32
 EMBEDDING_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
-
-
-def class_of(meta: Mapping[str, Any] | None) -> str:
-    """The data class recorded in a metadata entry (``internal`` without one)."""
-    value = (meta or {}).get("data_class")
-    if value is None:
-        return DEFAULT_CLASS
-    if isinstance(value, str) and CLASS_NAME.fullmatch(value):
-        return value
-    return HIGHEST_CLASS
 
 
 def point_id(value: str | int) -> str | int:

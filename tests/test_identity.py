@@ -23,7 +23,8 @@ from auth.models import (
 )
 
 FIELDS = {"acl_users", "acl_groups"}
-SETTINGS = {"rbac_identity_collections": "nc-*,files"}
+# The fence (test_fence.py) is off here: these tests compare payloads as stored.
+SETTINGS = {"rbac_identity_collections": "nc-*,files", "rbac_fence_results": False}
 
 
 def _claims(user: str | None = "alice", groups: list[str] | None = None) -> OIDCClaims:

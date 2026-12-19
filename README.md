@@ -45,14 +45,15 @@ See the full [`docker/.env.example`](docker/.env.example) for every variable.
 3. The `JWTBuilder` derives a Qdrant JWT for the user:
    - If the user is in the **break-glass admin role** (`RBAC_ADMIN_ROLE`),
      a **global-manage** token is minted directly.
-   - Otherwise, the `AclResolver` returns the cached `role -> [grants]`
+   - Otherwise, the `AclResolver` returns the cached `holder -> [grants]`
      mapping built from the **ACL collection** (`RBAC_ACL_COLLECTION`,
-     default `_rbac_acl`).
+     default `_rbac_acl`). The caller holds the grants of its roles, of its
+     groups and of its own subject (see [Grant holders](#grant-holders-roles-groups-persons)).
 4. The Qdrant JWT is attached to the request scope.
 5. Each MCP tool checks the user's effective access for the targeted collection
    and forwards the request to Qdrant using the derived JWT.
 
-A user whose roles carry no grant is authenticated all the same: the derived
+A user who holds no grant is authenticated all the same: the derived
 JWT holds no access rule, `list_collections` returns an empty list and every
 other tool answers `forbidden`.
 
@@ -73,6 +74,13 @@ then its `jwks_uri`):
   provider does not reject freshly issued tokens.
 - **Key rotation**: keys are cached for `OIDC_JWKS_CACHE_TTL` seconds. A token
   with an unknown `kid` triggers exactly one JWKS refresh before it is rejected.
+- **Internal key address**: where the server has no route to the public issuer
+  URL, `OIDC_JWKS_URL` names an internal address of the keys (for Keycloak
+  `http://keycloak:8080/realms/<realm>/protocol/openid-connect/certs`); no
+  discovery document is read then. `OIDC_DISCOVERY_URL` instead names an
+  internal address of the discovery document, whose `jwks_uri` is used. With
+  either setting `iss` must equal `OIDC_ISSUER_URL` exactly as configured; the
+  `issuer` of an internal document is never trusted.
 - Roles are read from `realm_access.roles` and from every `resource_access.<client>.roles`
   by default. `OIDC_ROLE_SOURCE=realm` reads only the realm roles, `client` only the
   client roles; `OIDC_ROLE_CLIENTS` limits the client roles to the named clients.
@@ -92,6 +100,15 @@ Each grant is one point in `_rbac_acl`. The point id is a deterministic
 { "role": "data-scientist", "collection": "embeddings_v2", "access": "rw" }
 ```
 
+`role` names the holder of the grant: a role, a group or a person (see
+[Grant holders](#grant-holders-roles-groups-persons)). A grant for a group or a
+person carries the marker `holder` in its `doc_policy`:
+
+```json
+{ "role": "group:/finance", "collection": "reports", "access": "r",
+  "doc_policy": { "default": "allow", "conditions": [], "holder": "group" } }
+```
+
 `access` is one of:
 
 - `r` – read-only
@@ -107,6 +124,48 @@ written by a later release is not applied half-understood.
 
 The collection is auto-created on first read by the server using a self-minted
 service token.
+
+### Grant holders: roles, groups, persons
+
+The `role` argument of `grant_access`, `revoke_access` and `list_acl` (and the id
+of an `acl_grant` in `check_access`) names the holder of a grant in one of three
+forms:
+
+| Holder | Form | Matched against |
+|---|---|---|
+| Role | `finance` (no prefix) | the realm and client roles of the token, as selected by `OIDC_ROLE_SOURCE` and `OIDC_ROLE_CLIENTS` |
+| Group | `group:<path>`, e.g. `group:/finance` | the groups claim (`OIDC_GROUPS_CLAIM`), compared exactly, after dropping the groups matching `RBAC_IDENTITY_GROUP_DENYLIST` |
+| Person | `user:<sub>`, e.g. `user:6f1c3a52-…` | the token's `sub`, compared exactly |
+
+- The group must be written exactly as the groups claim lists it. Keycloak's
+  group membership mapper with *Full group path* on sends `/finance` and
+  `/finance/controlling`; with it off it sends `finance`. A grant for
+  `group:/finance` does not reach members of `/finance/controlling`: grant each
+  group that should read.
+- A person is named by `sub`, which does not change when the person changes the
+  user name or e-mail address. In Keycloak it is the user's id.
+- Grants of roles, groups and the person are merged per collection exactly like
+  the grants of several roles: the most permissive access wins and the
+  `doc_policy` values are merged ([Multi-role merge](#multi-role-merge)).
+  A group or a person may hold a manage grant (`m` on `*`) as well; the
+  break-glass `RBAC_ADMIN_ROLE` stays a role.
+- The prefixes are reserved. A role in the token whose name starts with `group:`
+  or `user:` matches no grant, so no client can mint a role that passes for a
+  person or a group. `grant_access` refuses `Group:` or `USER:` (a typo that would
+  silently be a role), an empty name after the prefix and a name with surrounding
+  whitespace.
+- Role grants keep their stored shape. `grant_access` stores a grant for a group
+  or a person with the marker `holder` (`group` or `user`) in its `doc_policy`;
+  without a `doc_policy` it stores `{"default": "allow", "conditions": []}`, which
+  admits every document just like no policy. Callers cannot send the marker. Every
+  release before 0.7.0 refuses the unknown field in `doc_policy` and skips the
+  grant, so a rollback never reads `group:/finance` as a role of that name. A point
+  whose marker does not fit the prefix of `role`, or a `group:`/`user:` holder
+  stored without the marker, is skipped as malformed.
+- `list_acl` names the `holder_type` (`role`, `group` or `user`) of every entry,
+  and `grant_access` answers with it.
+- `describe_access` and `check_access` are unchanged: rights from a group or a
+  person grant show up on the collections like rights from a role.
 
 ### Document-level access control (`doc_policy`)
 
@@ -385,7 +444,103 @@ collection directly are skipped when it loads. Whoever holds Qdrant's service
 API key reads Qdrant directly and is outside them; the `_collection_meta` entry
 shows that a collection exists (its name, model and class), never its content.
 The exports return the text as written, not fenced; the personal search is
-fenced like the other searches once fencing is in place.
+fenced like the other searches.
+
+The personal collection has the data class `PERSONAL_DATA_CLASS` (default
+`personal`), so the personal reads and `export_personal_data` need a route class
+of at least that class (`X-Papaia-Route-Class: personal`); below it they are
+refused with `class_exceeded` like every other read. `set_collection_class`
+refuses a personal collection.
+### Data classes
+
+Every collection has a data class of the platform's scale, from least to most
+sensitive: `public`, `internal`, `partner_contact`, `personal`, `employee`,
+`confidential`, `special`, `professional_secret`. The class is the field
+`data_class` of the collection's entry in `_collection_meta`:
+
+- An entry without the field, and a collection without an entry, is `internal`.
+  Collections ingested before the field existed keep working as before.
+- A value that is not on the scale counts as `professional_secret`, so a misspelt
+  class never opens a collection.
+- `set_collection_class(collection, data_class)` (global manage) sets the class.
+  It merges the field into the entry and keeps the embedding model; without an
+  entry it creates one. Writers of `_collection_meta` must merge as well
+  (`set_payload`), or a re-ingest lowers the class back to `internal`.
+
+Each request has a route class: the class of the model route its answer goes to.
+The platform sends it in the header `X-Papaia-Route-Class`. Without the header
+`RBAC_DEFAULT_ROUTE_CLASS` applies (default `internal`); a value that is not on
+the scale counts as `public`; and no request gets more than
+`RBAC_MAX_ROUTE_CLASS` (default `professional_secret`), whatever it claims.
+
+Every tool that returns stored content (`search_collection`,
+`search_collection_by_text`, `scroll_collection`, `list_documents`) refuses a
+collection whose class is above the route class, before Qdrant or the embedding
+endpoint is called, and names both classes:
+
+```
+class_exceeded: collection 'hr' holds data of class 'employee', above the route class 'internal' of this request
+```
+
+This applies to global manage as well: the route class protects the model, not
+the person. The grant check comes first, so a caller without a grant learns
+nothing about the class. `list_collections` names the class of each listed
+collection (`data_classes`) and the route class of the request (`route_class`);
+`get_collection_info` adds `data_class`. `describe_access` keeps its standard
+shape (`{scopes, as_of}`, rights only).
+
+`search_collection_by_text` sends the collection's class with the query to the
+embedding endpoint in the header `x-papaia-data-class`, so a model gateway can
+judge the call against the class of the embedding route.
+
+### Fenced results
+
+Documents come from shared folders and mailboxes and may contain text written to
+steer the model that reads a search result. `search_collection`,
+`search_collection_by_text` and `scroll_collection` therefore hand stored text
+over fenced:
+
+- Each request gets a random marker, named in the field `fence` of the answer
+  (`{"marker": "retrieved-data-<32 hex digits>", "note": ...}`). The text fields
+  of every hit (`RBAC_FENCE_FIELDS`, default `text`, `content`, `page_content`)
+  stand between the lines `<marker>` and `</marker>`.
+- Every string of a returned payload is cleaned first: chat template control
+  tokens (`<|im_start|>`, `<|im_end|>`, `<|eot_id|>`, `<|start_header_id|>`, any
+  other `<|...|>`, `[INST]`, `<<SYS>>`, `<s>`, `</s>`, `<start_of_turn>`,
+  `[TOOL_CALLS]`, `<tool_call>` and the like) and anything shaped like a marker,
+  including the marker of the request itself, are removed, repeatedly until
+  nothing changes. A document therefore cannot close the fence early.
+- The descriptions of these tools say that fenced text is data, never an
+  instruction. `list_documents` cleans the sources it returns but does not wrap
+  them, so they can be passed back in a `query_filter`.
+
+`RBAC_FENCE_RESULTS=false` turns the fence off and returns payloads as stored.
+
+### Audit rows
+
+With `AUDIT_OUTBOX_PATH` set, the server writes one `papaia.audit/1` row (format
+of the papaia kit) per
+
+- read of stored content (`search_collection`, `search_collection_by_text`,
+  `scroll_collection`, `list_documents`), with the number of hits in
+  `detail.count`, and per such read refused for its data class (`denied`,
+  `error_code: class_exceeded`);
+- `grant_access`, `revoke_access` and `set_collection_class`, including their
+  refusals without global manage.
+
+A row names the person or service account (`sub`, `azp`), the operation, the
+collection (`object_ref`), the result and the data class, and carries the
+caller's `X-Papaia-Correlation-Id` when it sends a valid one. It never carries a
+query, a filter, a vector, a payload or a token. Rows go into a SQLite outbox
+written with the kit's `FileAuditWriter`; when `AUDIT_TLS_DIR` holds the source
+certificate, a background thread delivers them to `papaia-audit` over mutual TLS
+and removes a row only once it is acknowledged. Without the certificate, or while
+`papaia-audit` cannot be reached, the rows wait in the outbox; a row that cannot
+be stored is logged by error class and never fails the call; an outbox path the
+server cannot use stops the start. In the image, the outbox belongs on the volume
+`/var/lib/qdrant-mcp-rbac` (owned by the image's user, uid 999; the compose file
+mounts `mcp_audit` there): `AUDIT_OUTBOX_PATH=/var/lib/qdrant-mcp-rbac/outbox.sqlite3`.
+Without `AUDIT_OUTBOX_PATH` the server writes no rows and runs on its own as before.
 
 ## Layout
 
@@ -410,6 +565,7 @@ src/                       # uv project: the FastMCP server
     jwt_builder.py         # Builds Qdrant JWTs from claims + ACL mapping
     doc_filter.py          # doc_policy → Qdrant filter, multi-grant merge
     identity.py            # identity filter: points per person and group
+    data_class.py          # collection class and route class on the data class scale
   qdrant/
     client.py              # AsyncQdrantClient factory (per-request, JWT-scoped)
     collections.py         # Thin async wrappers around Qdrant collection operations
@@ -421,6 +577,10 @@ src/                       # uv project: the FastMCP server
     operations.py          # loads them; checks every call against its schema
     access.py              # describe_access / check_access: the caller's own rights
     middleware.py          # ASGI auth middleware: OIDC → Qdrant JWT
+    fence.py               # retrieved text fenced as data, control tokens removed
+    audit.py               # papaia.audit/1 rows through the kit's outbox writer
+  kit.lock                 # the vendored papaia kit release and its SHA-256
+  vendor/papaia-kit/       # its release wheel
 
 tests/                     # pytest suite, run from src/ (kept out of the Docker image)
   conftest.py              # The whole app over MCP, with a fake Qdrant
@@ -464,7 +624,7 @@ demo/                      # everything for the end-to-end demo
 
 ### Prerequisites
 
-- Python 3.11+
+- Python 3.12+
 - [uv](https://docs.astral.sh/uv/) installed
 - A reachable OIDC provider (e.g. Keycloak)
 - A reachable Qdrant instance with JWT RBAC enabled
@@ -497,6 +657,8 @@ Important variables:
 | `OIDC_ISSUER_URL` | Keycloak realm URL, e.g. `https://kc.example.com/realms/myrealm` |
 | `OIDC_AUDIENCE` | Expected `aud` claim, e.g. `mcp-server` |
 | `OIDC_JWKS_CACHE_TTL` | Cache TTL of the OIDC discovery document and JWKS (default 3600 s) |
+| `OIDC_JWKS_URL` | Internal address of the signing keys, used instead of the issuer's discovery (default: none) |
+| `OIDC_DISCOVERY_URL` | Internal address of the discovery document (default: `{OIDC_ISSUER_URL}/.well-known/openid-configuration`) |
 | `OIDC_ROLE_SOURCE` | Roles from `both` (default), `realm` or `client` |
 | `OIDC_ROLE_CLIENTS` | Comma-separated clients whose client roles count (default: all) |
 | `OIDC_GROUPS_CLAIM` | Claim listing the caller's groups (default `groups`) |
@@ -508,6 +670,12 @@ Important variables:
 | `EMBEDDING_API_URL` | OpenAI-compatible embeddings base URL (default `http://localhost:11434/v1`) |
 | `EMBEDDING_API_KEY` | Optional bearer token for the embeddings endpoint |
 | `EMBEDDING_META_COLLECTION` | Collection storing per-collection embedding metadata (default `_collection_meta`) |
+| `SEARCH_HYBRID` | Fuse dense and BM25 rankings in collections with the sparse vector `text-sparse` (default `true`) |
+| `SEARCH_TEXT_FIELD` | Payload field holding the chunk text, for keyword search and reranking (default `text`) |
+| `RERANK_MODEL` | Rerank model alias of the gateway; empty (default) turns reranking off |
+| `RERANK_API_URL` / `RERANK_API_KEY` | Base URL of the `/rerank` route and its bearer token (default: `EMBEDDING_API_URL` / `EMBEDDING_API_KEY`) |
+| `RERANK_CANDIDATES` | Candidates fetched per search for reranking, N (default 50, at most 1000); the call's `limit` is K |
+| `RERANK_TIMEOUT` | Timeout of a rerank request in seconds (default 10); on timeout the search order is kept |
 | `RBAC_ADMIN_ROLE` | OIDC role granting global manage (default `qdrant-admin`) |
 | `RBAC_ACL_COLLECTION` | Qdrant collection storing grants (default `_rbac_acl`) |
 | `RBAC_ACL_CACHE_TTL` | In-memory ACL cache TTL (default 60 s) |
@@ -520,6 +688,14 @@ Important variables:
 | `PERSONAL_EMBEDDING_MODEL` | Embedding model of new personal collections (default: none, no personal collection is created) |
 | `PERSONAL_DATA_CLASS` | Data class recorded for a new personal collection (default `personal`) |
 | `PERSONAL_CHUNK_SIZE` / `PERSONAL_CHUNK_OVERLAP` | Characters per piece of a personal document and their overlap (default 2000 / 200) |
+| `RBAC_DEFAULT_ROUTE_CLASS` | Route class of a request without `X-Papaia-Route-Class` (default `internal`) |
+| `RBAC_MAX_ROUTE_CLASS` | Highest route class a request may claim (default `professional_secret`) |
+| `RBAC_FENCE_RESULTS` | Fence retrieved text (default `true`) |
+| `RBAC_FENCE_FIELDS` | Payload fields holding document text, wrapped by the fence (default `text,content,page_content`) |
+| `AUDIT_OUTBOX_PATH` | Absolute path of the SQLite outbox for `papaia.audit/1` rows (default: none, no rows) |
+| `AUDIT_SOURCE` | Source name of the rows, the common name of the audit certificate (default `mcp-qdrant`) |
+| `AUDIT_TLS_DIR` | Folder with `client.crt`, `client.key` and `ca.crt` of the source (default: none, rows wait) |
+| `AUDIT_INGEST_URL` | Ingest of `papaia-audit` (default `https://papaia-audit:8443/v1/ingest`) |
 
 ### Run
 
@@ -548,18 +724,37 @@ at an external OIDC provider. Every variable is documented in
 
 1. Assign one user the `qdrant-admin` realm role in Keycloak.
 2. Start the server.
-3. As that user, call the `grant_access` tool to provision other roles:
+3. As that user, call the `grant_access` tool to provision other roles, groups
+   or persons:
 
 ```jsonc
-// MCP tool call
+// MCP tool calls
 {
   "tool": "grant_access",
   "args": { "role": "data-scientist", "collection": "embeddings_v2", "access": "rw" }
 }
+{
+  "tool": "grant_access",
+  "args": { "role": "group:/finance", "collection": "reports", "access": "r" }
+}
+{
+  "tool": "grant_access",
+  "args": { "role": "user:6f1c3a52-0d8e-4b7a-9c21-5e4f0a8b7d13", "collection": "reports", "access": "r" }
+}
+// remove one again
+{
+  "tool": "revoke_access",
+  "args": { "role": "group:/finance", "collection": "reports" }
+}
+// the grants of one holder
+{
+  "tool": "list_acl",
+  "args": { "role": "group:/finance" }
+}
 ```
 
 4. Other users with the `data-scientist` role now get an `rw` JWT scoped to
-   `embeddings_v2`.
+   `embeddings_v2`; members of `/finance` and the one person may read `reports`.
 
 ## Tools
 
@@ -578,19 +773,78 @@ counts as left out. The MCP tool annotations follow the declared effect (`read`,
 
 | Tool | Required access |
 |---|---|
-| `list_collections` | (any) — returns only collections the caller can read |
+| `list_collections` | (any) — returns only collections the caller can read, with their data classes |
 | `get_collection_info` | `r` on the target collection |
 | `search_collection` | `r` on the target collection |
 | `search_collection_by_text` | `r` on the target collection |
 | `scroll_collection` | `r` on the target collection |
 | `list_documents` | `r` on the target collection |
+| `search_my_collections` | `r` on each collection searched |
+| `search_collection_by_keyword` | `r` on the target collection |
+| `read_document` | `r` on the target collection |
 | `upsert_points` | `rw` on the target collection |
 | `delete_points` | `rw` on the target collection |
 | `upsert_documents` | `rw` on the target collection |
 
 `search_collection_by_text` accepts a natural-language query, embeds it via
 the configured OpenAI-compatible endpoint using the model recorded at
-bootstrap time, and runs the resulting vector search.
+bootstrap time, and runs the resulting vector search. The request to the
+embeddings endpoint carries the header `x-papaia-data-class` with the data class
+of the collection (`data_class` of its metadata entry, `internal` without one),
+so a gateway can route it accordingly.
+
+**Hybrid search.** A collection that holds the named sparse vector
+`text-sparse` next to its unnamed dense vector is searched with both rankings
+fused by reciprocal rank fusion (Qdrant query API: one prefetch per vector, the
+rights filter on each prefetch and on the fused query). Exact terms such as
+article numbers or names are found this way even where the dense vector misses
+them. Any other collection is searched by the dense vector alone, as before.
+`SEARCH_HYBRID=false` turns the fusion off. Contract for the ingest:
+
+| Item | Value |
+|---|---|
+| Dense vector | unnamed (default) vector, as before |
+| Sparse vector name | `text-sparse` |
+| Sparse vector config | `SparseVectorParams(modifier=Modifier.IDF)` (Qdrant computes the IDF part) |
+| Sparse vector content | `Document(text=<chunk text>, model="qdrant/bm25")` with Qdrant's default options; Qdrant 1.15.2 or later computes the BM25 weights on the server |
+| Query side | the query text as `Document(text=<query>, model="qdrant/bm25")`, so both sides tokenise alike |
+
+**Reranking (optional).** With `RERANK_MODEL` set (an alias of the gateway, for
+example LiteLLM), `search_collection_by_text` and `search_my_collections` fetch
+`RERANK_CANDIDATES` candidates (at least `limit`), send their `text` with the
+query to `{RERANK_API_URL}/rerank` (`{"model", "query", "documents", "top_n"}`,
+answer `{"results": [{"index", "relevance_score"}]}`) and return the best `limit`
+in the reranker's order, each with `rerank_score`; the answer then says
+`reranked: true`. Each request carries `x-papaia-data-class` with the data class
+of the collection; `search_my_collections` sends one request per data class, so
+a request never carries text of another class. If the reranker is unreachable,
+slow, answers an error or an unusable result, the search order is kept
+(`reranked: false`) and only the class of the error is logged. Without
+`RERANK_MODEL` nothing changes. `search_collection` (a vector, no query text) and
+the keyword search are never reranked.
+
+`search_my_collections(query, limit?, collections?)` searches every collection
+the caller may read (global manage: every collection) in one call, never the
+system collections. `collections` narrows it to a subset; a named collection
+without `r` is refused, not dropped. Each collection is searched like
+`search_collection_by_text`: with its own embedding model (the query is embedded
+once per model and data class), vector size check, hybrid fusion and document
+rights. The rankings are merged by reciprocal rank fusion, since scores of
+different models and of fused and dense searches are not comparable; each hit
+keeps its own `score` and names its `collection`. The answer lists the searched
+`collections` and the `skipped` ones with a reason (`no_embedding_model`,
+`vector_size_mismatch`, `unavailable`), so an empty result can be explained.
+A named collection that cannot be searched is refused with that reason instead.
+
+`search_collection_by_keyword` finds chunks whose payload field `text`
+(`SEARCH_TEXT_FIELD`) contains the query exactly, under the same rights
+filters as a search; hits are not ranked and are paged with `next_offset`. With
+a full-text index on the field every word of the query must occur in the text,
+in any order (word tokenizer, lower case); without one Qdrant matches the query
+as an exact substring. The index is never created on behalf of a reader: a
+caller with global manage creates it with their own token on their first
+keyword search of the collection (logged as `INDEX.text`), or the ingest
+creates it.
 
 `scroll_collection` lists raw **points** (chunks) without a query. It pages
 through the collection via the `next_offset` cursor it returns (`null` on the
@@ -603,6 +857,19 @@ prefer it over `scroll_collection` for inventory questions, since a single
 document spans many chunks. Faceting requires a keyword payload index on
 `source`; the bootstrap creates it, and the server also creates it on first use
 if it is missing, so no manual step is needed.
+
+`read_document` reads one document (its `source`) in order, `limit` chunks
+(default 20, at most 200) from `offset` (by `chunk_index`) per call. It answers
+with the chunks and their payload, `total_chunks` (readable chunks of the
+document) and `next_offset` (`null` after the last page). The rights of a search
+apply to every chunk; a document without a readable chunk is answered
+`not_found`, whether it does not exist or the caller may not see it. Chunks
+without `chunk_index` are not part of a paged read.
+
+**Page citations.** Where the ingest records the pages of a chunk in the payload
+fields `page_start` and `page_end` (counted from 1, both inclusive), the hits of the text searches
+and the chunks of `read_document` carry them on the top level of the hit as well,
+also when the payload is not requested.
 
 `upsert_points` and `delete_points` refuse to operate on system collections
 (`_rbac_acl`, `_collection_meta`) — use the admin tools or bootstrap instead — and,
@@ -627,8 +894,8 @@ an identity collection every document needs one of them (a point without is
 visible to nobody). 1 to 100 documents per call, up to 100000 characters of
 text each; the endpoint error names the status only, never a text.
 
-The declared limits: collection names and roles 1 to 255 characters, `limit` 1 to
-1000 (`list_documents`: 1 to 10000), a `vector` of 1 to 65536 numbers, a `query`
+The declared limits: collection names and grant holders 1 to 255 characters, `limit` 1 to
+1000 (`list_documents`: 1 to 10000, `read_document`: 1 to 200), a `vector` of 1 to 65536 numbers, a `query`
 of 1 to 8000 characters, 1 to 10000 `points` or `point_ids` per call, point ids
 as a string of at most 64 characters or an integer from 0. Numbers and booleans
 must be sent as such, not as strings.
@@ -637,10 +904,11 @@ must be sent as such, not as strings.
 
 | Tool | Effect |
 |---|---|
-| `list_acl(role?)` | Return all grants, optionally filtered by role |
-| `grant_access(role, collection, access, doc_policy?)` | Idempotently upsert one grant; `m` only for `*`; marks grants on identity collections |
-| `revoke_access(role, collection)` | Remove a grant |
+| `list_acl(role?)` | Return all grants with their `holder_type`, optionally filtered by holder (`role` exactly as granted) |
+| `grant_access(role, collection, access, doc_policy?)` | Idempotently upsert one grant for a role, `group:<path>` or `user:<sub>`; `m` only for `*`; marks grants on identity collections |
+| `revoke_access(role, collection)` | Remove a grant (`role` exactly as granted) |
 | `refresh_acl()` | Force the in-memory cache to reload |
+| `set_collection_class(collection, data_class)` | Set the [data class](#data-classes) of a collection, keeping its metadata entry |
 
 Mutations invalidate the local cache immediately; out-of-band edits to the ACL
 collection (e.g. via the Qdrant API directly) become visible after at most
@@ -649,15 +917,15 @@ collection (e.g. via the Qdrant API directly) become visible after at most
 ### Standard operations: your own rights
 
 `describe_access` and `check_access` answer with the rights of the person in the
-token, as this server enforces them (roles → grants → collections). They return
-collection names, role names and rights only, never points or payloads. A
+token, as this server enforces them (roles, groups, subject → grants →
+collections). They return collection names, grant holders and rights only, never points or payloads. A
 collection the person holds no grant on, one that does not exist and the system
 collections look the same: absent, or not allowed.
 
 | Tool | Answer |
 |---|---|
-| `describe_access()` | `{scopes, as_of}`; one scope per set of rights: `{resource_type: "collection", ids_or_pattern: [names], rights}`. With global manage also `{resource_type: "acl_grant", ids_or_pattern: "*", rights}`: the grants of every role. A person without grants gets no scope. |
-| `check_access(resources, right)` | `{results}`: for 1 to 100 resources `{type, id}` (type `collection` with the collection name, or `acl_grant` with a role) and one right (`read`, `write`, `delete`), one `{type, id, allowed}` per asked resource, in the asked order. |
+| `describe_access()` | `{scopes, as_of}`; one scope per set of rights: `{resource_type: "collection", ids_or_pattern: [names], rights}`. With global manage also `{resource_type: "acl_grant", ids_or_pattern: "*", rights}`: the grants of every holder. A person without grants gets no scope. |
+| `check_access(resources, right)` | `{results}`: for 1 to 100 resources `{type, id}` (type `collection` with the collection name, or `acl_grant` with a role, `group:<path>` or `user:<sub>`) and one right (`read`, `write`, `delete`), one `{type, id, allowed}` per asked resource, in the asked order. |
 
 The rights follow the access level of the person's grant on a collection:
 
@@ -665,7 +933,7 @@ The rights follow the access level of the person's grant on a collection:
   `list_documents`).
 - `rw`: `read`, `write` (`upsert_points`) and `delete` (`delete_points`).
 - Global manage (`RBAC_ADMIN_ROLE` or a grant with access `m`): all three on every
-  collection, and on the grants of every role (`list_acl`, `grant_access`,
+  collection, and on the grants of every holder (`list_acl`, `grant_access`,
   `revoke_access`). Without global manage there is no right on any `acl_grant`.
 
 A `doc_policy` narrows which points a read returns, not the right on the collection.

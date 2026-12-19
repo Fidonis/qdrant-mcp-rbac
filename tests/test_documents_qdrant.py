@@ -57,8 +57,11 @@ class _Caller:
 
 @asynccontextmanager
 async def _world(
-    monkeypatch: pytest.MonkeyPatch, **settings: Any
+    monkeypatch: pytest.MonkeyPatch, route_class: str = "personal", **settings: Any
 ) -> AsyncIterator[dict[str, Any]]:
+    # Stored text is compared as written here; the fence has tests of its own
+    # (test_fence.py, test_personal_reads_are_fenced_and_need_their_class).
+    settings = {"rbac_fence_results": False, **settings}
     run = uuid.uuid4().hex[:8]
     collection = f"it-docs-{run}"
     acl = f"_it_acl_{run}"
@@ -90,6 +93,7 @@ async def _world(
         ):
             mcp = McpClient(http)
             await mcp.initialize()
+            mcp.extra_headers = {"X-Papaia-Route-Class": route_class}
             endpoint = Embeddings(size=SIZE).install(monkeypatch, queries=True)
             yield {"mcp": mcp, "caller": caller, "collection": collection, "acl": acl,
                    "meta": meta, "endpoint": endpoint, "cleanup": cleanup}
@@ -236,3 +240,28 @@ async def test_replace_delete_export_and_erase(monkeypatch: pytest.MonkeyPatch) 
     assert await _count(world, mine) == -1
     assert meta_left == []
     assert empty["documents"] == []
+
+
+async def test_personal_reads_are_fenced_and_need_their_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _world(monkeypatch, route_class="internal", rbac_fence_results=True,
+                      **PERSONAL) as world:
+        mcp, caller, run = world["mcp"], world["caller"], world["collection"][-8:]
+        carol = f"carol-{run}"
+        world["cleanup"].add(collection_for(carol))
+        caller.be(carol, ["staff"])
+        # Writing needs no route class: nothing stored goes back to the model.
+        structured(await mcp.call("add_personal_document", {"text": "epsilon note"}))
+        refused = await mcp.call("search_personal_documents", {"query": "epsilon"})
+        mcp.extra_headers = {"X-Papaia-Route-Class": "personal"}
+        found = structured(await mcp.call("search_personal_documents", {"query": "epsilon"}))
+        caller.be("admin", [ADMIN_ROLE])
+        reclassed = await mcp.call("set_collection_class", {
+            "collection": collection_for(carol), "data_class": "public"})
+    assert error_text(refused).startswith(
+        f"class_exceeded: collection '{collection_for(carol)}' holds data of class 'personal'"
+    )
+    marker = found["fence"]["marker"]
+    assert found["results"][0]["payload"]["text"] == f"<{marker}>\nepsilon note\n</{marker}>"
+    assert error_text(reclassed).startswith("forbidden: '" + collection_for(carol))
