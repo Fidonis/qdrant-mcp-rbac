@@ -1,6 +1,22 @@
 {
   "entry": "qdrant.collections",
   "audience": "mcp-qdrant",
+  "client_effects": {
+    "list_collections": "r",
+    "get_collection_info": "r",
+    "search_collection": "r",
+    "search_collection_by_text": "r",
+    "scroll_collection": "r",
+    "list_documents": "r",
+    "upsert_points": "w",
+    "delete_points": "d",
+    "list_acl": "manage",
+    "grant_access": "manage",
+    "revoke_access": "manage",
+    "refresh_acl": "manage",
+    "describe_access": "r",
+    "check_access": "r"
+  },
   "operations": [
     {
       "name": "list_collections",

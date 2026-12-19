@@ -49,8 +49,10 @@ See the full [`docker/.env.example`](docker/.env.example) for every variable.
      mapping built from the **ACL collection** (`RBAC_ACL_COLLECTION`,
      default `_rbac_acl`).
 4. The Qdrant JWT is attached to the request scope.
-5. Each MCP tool checks the user's effective access for the targeted collection
-   and forwards the request to Qdrant using the derived JWT.
+5. Each MCP tool first checks that the calling client (claim `azp`) is released
+   for the tool's effect (see [Effects per calling client](#effects-per-calling-client)),
+   then the user's effective access for the targeted collection, and forwards
+   the request to Qdrant using the derived JWT.
 
 A user whose roles carry no grant is authenticated all the same: the derived
 JWT holds no access rule, `list_collections` returns an empty list and every
@@ -352,6 +354,7 @@ src/                       # uv project: the FastMCP server
     operations.json        # declared operations: names, effects, input schemas
     operations.py          # loads them; checks every call against its schema
     access.py              # describe_access / check_access: the caller's own rights
+    client_effects.py      # effects released per calling client (azp)
     middleware.py          # ASGI auth middleware: OIDC → Qdrant JWT
 
 tests/                     # pytest suite, run from src/ (kept out of the Docker image)
@@ -449,6 +452,10 @@ Important variables:
 | `RBAC_IDENTITY_USER_CLAIM` | Claim matched against it: `preferred_username` (default), `sub`, `email` |
 | `RBAC_IDENTITY_GROUP_FIELD` | Payload field listing the groups (default `acl_groups`) |
 | `RBAC_IDENTITY_GROUP_DENYLIST` | Glob patterns of groups that never count (default: none) |
+| `RBAC_CLIENT_EFFECTS_FILE` | JSON file with the effects released per calling client, re-read when it changes (default: none) |
+| `RBAC_CLIENT_EFFECTS` | Clients configured with the server, `client=letters`, comma-separated, e.g. `librechat=rwd,admin-ui=rwdm` (default: none) |
+| `RBAC_UNKNOWN_CLIENT_EFFECTS` | Letters released for a client named nowhere and for a token without `azp` (default `r`) |
+| `RBAC_CLIENT_EFFECTS_STRICT` | `true`: a client named nowhere gets no effect (default `false`) |
 
 ### Run
 
@@ -580,6 +587,86 @@ The rights follow the access level of the person's grant on a collection:
 A `doc_policy` narrows which points a read returns, not the right on the collection.
 On an [identity collection](#identity-filter-per-person-and-group), `rw` gives `read`
 only, since its write tools need global manage.
+
+Both answer with the person's rights; they do not narrow them to the effects of
+the calling client (next section).
+
+### Effects per calling client
+
+A token carries the rights of a person. The client it was issued to (claim
+`azp`) can be limited further: a client released for reading gets a token that
+reads within the person's rights and nothing else, even when the person holds
+`rw` or the admin role. Every tool needs one client effect, declared in
+[`operations.json`](src/mcp_app/operations.json) under `client_effects`:
+
+| Effect | Tools |
+|---|---|
+| `r` | `list_collections`, `get_collection_info`, `search_collection`, `search_collection_by_text`, `scroll_collection`, `list_documents`, `describe_access`, `check_access` |
+| `w` | `upsert_points` |
+| `d` | `delete_points` |
+| `manage` (letter `m`) | `list_acl`, `grant_access`, `revoke_access`, `refresh_acl` |
+
+`manage` does not include `r`, `w` or `d`: an admin client is released for
+`rwdm`. The check comes before anything else, the input check included. A
+refusal answers
+
+```text
+forbidden: the calling client '<azp>' is not released for effect '<effect>', which '<tool>' requires
+```
+
+and is logged as `CLIENT.deny sub=… azp=… operation=… effect=… released=…`
+together with an audit row (`result: denied`, `error_code:
+client_effect_denied`, the tool's declared effect). The person's grants still
+apply on top: a client released for `rwd` writes only where the person may.
+
+Where a client's effects come from, first match wins:
+
+1. `RBAC_CLIENT_EFFECTS`: clients configured with the server, typically the
+   chat client and an admin console, e.g. `librechat=rwd,admin-ui=rwdm`.
+2. `RBAC_CLIENT_EFFECTS_FILE`: a file the platform renders from its confirmed
+   pairings (format below).
+3. Every other client, and a token without `azp`: `RBAC_UNKNOWN_CLIENT_EFFECTS`
+   (default `r`, read only), or nothing at all with
+   `RBAC_CLIENT_EFFECTS_STRICT=true`.
+
+Without any of these settings nothing is limited, as in earlier releases, and
+the server logs a warning at start. Setting only `RBAC_CLIENT_EFFECTS_STRICT=true`
+refuses every client that `RBAC_CLIENT_EFFECTS` does not name.
+
+**The file.** UTF-8 JSON, at most 1 MiB, in one of two shapes:
+
+```json
+{"flow-engine": ["r"], "papaia-me": ["r", "w", "d"], "admin-ui": ["r", "w", "d", "m"]}
+```
+
+or the allow list of the platform, of which only the entry of this server's
+`OIDC_AUDIENCE` counts (a file without that entry releases no client):
+
+```json
+{
+  "version": 1,
+  "audiences": {
+    "mcp-qdrant": {
+      "flow-engine": ["read"],
+      "papaia-me": ["read", "write", "delete"]
+    }
+  }
+}
+```
+
+- Effects as letters `r`, `w`, `d`, `m` or names `read`, `write`, `delete`,
+  `manage`. `x`/`check` is accepted and releases no tool. A client missing from
+  the file has no entry, not an empty one; `[]` releases nothing.
+- An unknown effect, a client id that is not a non-empty string of at most 255
+  characters, unknown top-level keys of the allow list or any other shape make
+  the whole file invalid.
+- The server checks the file on every call (`stat`) and reads it again once it
+  was replaced or changed. Replace it by rename and mount its **folder**
+  read-only: a single-file bind mount keeps showing the old file after a rename.
+- A missing, unreadable or invalid file releases nothing: its clients get the
+  effects of an unknown client until a valid file is in place. The server never
+  keeps an earlier list, so a revoked pairing cannot outlive its file. Each
+  state of the file is logged once.
 
 ## Local development with docker-compose
 

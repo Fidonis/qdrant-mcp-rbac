@@ -12,6 +12,9 @@ _SRC_DIR = Path(__file__).resolve().parent
 
 # The identity filter works on top-level payload fields, never on a path.
 IDENTITY_FIELD_PATTERN = r"^[A-Za-z0-9_-]+$"
+# Effects of a calling client written as letters: read, write, delete, manage
+# and check (check is accepted from pairings but releases no tool).
+CLIENT_EFFECT_LETTERS = r"^[rwdmx]*$"
 
 
 class Settings(BaseSettings):
@@ -95,6 +98,22 @@ class Settings(BaseSettings):
     # Comma-separated glob patterns of groups that never count, for example
     # technical groups of service accounts.
     rbac_identity_group_denylist: str = ""
+
+    # Client effects (mcp_app/client_effects.py). A token carries the rights
+    # of a person, but the calling client (claim `azp`) may only use the
+    # effects released for it: r (read), w (write), d (delete), m (manage).
+    # JSON file mapping each client to its effects, rendered by the platform
+    # from the confirmed pairings and re-read when it changes. Empty: no file.
+    rbac_client_effects_file: str = ""
+    # Clients configured here, for example the chat or an admin console:
+    # comma-separated `client=letters`, e.g. `librechat=rwd,admin-ui=rwdm`.
+    # An entry here replaces the file's entry for the same client.
+    rbac_client_effects: str = ""
+    # Effects of a client named neither here nor in the file, and of a token
+    # without `azp`.
+    rbac_unknown_client_effects: str = Field(default="r", pattern=CLIENT_EFFECT_LETTERS)
+    # true: a client named neither here nor in the file gets no effect at all.
+    rbac_client_effects_strict: bool = False
 
 
 def split_list(value: str) -> list[str]:

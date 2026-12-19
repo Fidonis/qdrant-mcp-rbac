@@ -38,8 +38,9 @@ from qdrant import meta as qmeta
 from qdrant.client import qdrant_client
 
 from . import access
+from .client_effects import client_effects_from_settings, make_gate
 from .middleware import STATE_CLAIMS, STATE_QDRANT_TOKEN
-from .operations import OPERATIONS, declared_tool
+from .operations import CLIENT_EFFECT_OF, OPERATIONS, declared_tool
 
 logger = logging.getLogger(__name__)
 
@@ -504,6 +505,23 @@ def register_tools(
 
     # --------------------- helpers (scoped to closure) --------------------
 
+    async def _audit(
+        operation: str,
+        effect: str,
+        result: str,
+        *,
+        ref: dict[str, str] | None = None,
+        data_class: str | None = None,
+        count: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        """One papaia.audit/1 row (0.6.0); never a query, text or payload.
+
+        Seam: the audit log of releases/0.6.0 replaces this pass-through. Until
+        then a refusal of the calling client is visible in the server log only
+        (``CLIENT.deny``).
+        """
+
     def _identity_applies(token: QdrantToken, collection: str) -> bool:
         """True when reads of ``collection`` by this caller are identity-filtered."""
         if token.has_global_manage:
@@ -681,11 +699,29 @@ def register_tools(
     missing = set(OPERATIONS) - {fn.__name__ for fn in tools}
     if missing:  # pragma: no cover - a declared operation without a tool is a bug
         raise RuntimeError(f"declared operations without a tool: {sorted(missing)}")
+    # No tool without a client effect: an unmapped tool would be callable by
+    # every client.
+    unmapped = {fn.__name__ for fn in tools} - set(CLIENT_EFFECT_OF)
+    if unmapped:  # pragma: no cover - load_client_effects already refuses this
+        raise RuntimeError(f"tools without a client effect: {sorted(unmapped)}")
+    client_gate = make_gate(
+        client_effects_from_settings(settings),
+        CLIENT_EFFECT_OF,
+        _caller,
+        {name: op.effect for name, op in OPERATIONS.items()},
+        _audit,
+    )
     for fn in tools:
-        mcp.add_tool(declared_tool(fn))
+        mcp.add_tool(declared_tool(fn, client_gate=client_gate))
 
 
 # ---------------------------- helpers ----------------------------
+
+
+def _caller() -> tuple[str, str | None]:
+    """``(sub, azp)`` of the request."""
+    claims = _require_claims()
+    return claims.sub, claims.azp
 
 
 def _require_qdrant_token() -> QdrantToken:
