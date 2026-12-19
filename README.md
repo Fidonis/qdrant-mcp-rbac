@@ -467,7 +467,7 @@ text on the server. Exactly one of the two is given.
   parse), `file_too_large`, `no_text` (nothing extracted, for example a scanned
   PDF without text recognition), `extraction_unavailable` and
   `extraction_failed` (service unreachable or failing). Each refusal of a file
-  is handed to the audit seam with its code (`denied`; `error` for
+  leaves an audit row with its code (`denied`; `error` for
   `extraction_failed`), naming the personal collection only.
 
 **Platform contract.** In the papaia core (profile `rag`), the search server
