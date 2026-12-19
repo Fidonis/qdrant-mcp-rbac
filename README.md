@@ -614,9 +614,9 @@ refusal answers
 forbidden: the calling client '<azp>' is not released for effect '<effect>', which '<tool>' requires
 ```
 
-and is logged as `CLIENT.deny sub=… azp=… operation=… effect=… released=…`
-together with an audit row (`result: denied`, `error_code:
-client_effect_denied`, the tool's declared effect). The person's grants still
+and is logged as `CLIENT.deny sub=… azp=… operation=… effect=… released=…`.
+It is also handed to the server's audit hook as a row with `result: denied`,
+`error_code: client_effect_denied` and the tool's declared effect. The person's grants still
 apply on top: a client released for `rwd` writes only where the person may.
 
 Where a client's effects come from, first match wins:
