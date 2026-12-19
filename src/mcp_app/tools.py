@@ -4,11 +4,17 @@ Every tool is an operation of the catalog entry ``qdrant.collections``
 (:mod:`mcp_app.operations`): its input schema is the declared one and is
 checked before the tool runs. The standard operations ``describe_access`` and
 ``check_access`` answer with the caller's own rights (:mod:`mcp_app.access`).
+
+Every read of stored content checks the collection's data class against the
+route class of the request (:mod:`auth.data_class`), hands the content over
+fenced (:mod:`mcp_app.fence`) and leaves a ``papaia.audit/1`` row
+(:mod:`mcp_app.audit`), as do refusals for the class and changes of grants
+and data classes.
 """
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Annotated, Any, cast
 
@@ -21,6 +27,14 @@ from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedR
 from qdrant_client.models import FieldCondition, Filter, MatchValue, PointStruct
 
 from auth.acl import ACL_SCROLL_PAGE_SIZE, AclResolver, acl_point_id, make_acl_point
+from auth.data_class import (
+    CLASS_EXCEEDED,
+    EMBEDDING_CLASS_HEADER,
+    ROUTE_CLASS_HEADER,
+    collection_class,
+    exceeds,
+    route_class,
+)
 from auth.doc_filter import DENY_ALL, build_doc_filter, combine_with_user_filter
 from auth.holders import holder_error, holder_type
 from auth.identity import IDENTITY_MARKER, identity_filter_from_settings
@@ -33,12 +47,14 @@ from auth.models import (
     QdrantToken,
     access_satisfies,
 )
-from config import Settings
+from config import Settings, split_list
 from qdrant import collections as qcoll
 from qdrant import meta as qmeta
 from qdrant.client import qdrant_client
 
 from . import access
+from .audit import AuditLog, Effect, Result, build_row, correlation_id, object_ref
+from .fence import DESCRIPTION_NOTE, Fence
 from .middleware import STATE_CLAIMS, STATE_QDRANT_TOKEN
 from .operations import OPERATIONS, declared_tool
 
@@ -48,6 +64,11 @@ logger = logging.getLogger(__name__)
 # tolerate a cold start on a self-hosted model, but bounded so a hung
 # provider can't pin a tool call indefinitely.
 _EMBEDDING_HTTP_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
+_CORRELATION_HEADER = "x-papaia-correlation-id"
+# Tools that return stored text and therefore hand it over fenced.
+FENCED_TOOLS = frozenset(
+    {"search_collection", "search_collection_by_text", "scroll_collection"}
+)
 
 
 def register_tools(
@@ -55,6 +76,7 @@ def register_tools(
     settings: Settings,
     resolver: AclResolver,
     service_token_factory: Callable[[], str],
+    audit: AuditLog | None = None,
 ) -> None:
     """Attach all Qdrant- and ACL-backed tools to the FastMCP server."""
 
@@ -69,6 +91,11 @@ def register_tools(
     identity = identity_filter_from_settings(settings)
     # Collections whose rights fields are known to be indexed in this process.
     identity_indexed: set[str] = set()
+    default_route_class = settings.rbac_default_route_class
+    max_route_class = settings.rbac_max_route_class
+    fence_on = settings.rbac_fence_results
+    fence_fields = split_list(settings.rbac_fence_fields)
+    audit_log = audit or AuditLog(settings)
 
     # -------------------------- data tools --------------------------
 
@@ -77,24 +104,32 @@ def register_tools(
 
         Internal system collections (ACL grants, embedding metadata) are
         hidden from this listing — they are managed by dedicated tools or
-        by the bootstrap process.
+        by the bootstrap process. ``data_classes`` names the data class of
+        each listed collection and ``route_class`` the class of this request:
+        a collection above it serves no content to this request.
         """
         token = _require_qdrant_token()
         if token.has_global_manage:
             async with qdrant_client(qdrant_url, token.token) as client:
                 names = await qcoll.list_collection_names(client)
-            return {"collections": [n for n in names if n not in system_collections]}
-        return {
-            "collections": sorted(
+            listed = [n for n in names if n not in system_collections]
+        else:
+            listed = sorted(
                 {rule.collection for rule in token.access_rules} - system_collections
             )
+        return {
+            "collections": listed,
+            "data_classes": await _classes_of(listed),
+            "route_class": _route_class(),
         }
 
     async def get_collection_info(collection: str) -> dict[str, Any]:
-        """Return metadata for a single collection. Requires read access."""
+        """Return metadata for a single collection, with its data class. Requires
+        read access."""
         token = _require_access(collection, "r")
         async with qdrant_client(qdrant_url, token.token) as client:
-            return await qcoll.get_info(client, collection=collection)
+            info = await qcoll.get_info(client, collection=collection)
+        return {**info, "data_class": collection_class(await _read_meta(collection))}
 
     async def search_collection(
         collection: str,
@@ -103,24 +138,29 @@ def register_tools(
         query_filter: dict[str, Any] | None = None,
         with_payload: bool = True,
     ) -> dict[str, Any]:
-        """Run a vector similarity search. Requires read access."""
-        token = _require_access(collection, "r")
-        effective_filter, deny_all, redact = await _read_filter(
-            token, collection, query_filter
-        )
-        if deny_all:
-            return {"results": [], "count": 0}
-        async with qdrant_client(qdrant_url, token.token) as client:
-            results = await qcoll.search(
-                client,
-                collection=collection,
-                vector=vector,
-                limit=limit,
-                query_filter=effective_filter,
-                with_payload=with_payload,
+        """Run a vector similarity search. Requires read access, and a data class
+        of the collection at most the route class of the request."""
+        token = await _require_read(collection, "search_collection")
+        data_class = await _guard_class(collection, "search_collection")
+
+        async def run() -> tuple[dict[str, Any], int]:
+            effective_filter, deny_all, redact = await _read_filter(
+                token, collection, query_filter
             )
-        results = _redacted(results, redact)
-        return {"results": results, "count": len(results)}
+            if deny_all:
+                return {**_fenced([]), "count": 0}, 0
+            async with qdrant_client(qdrant_url, token.token) as client:
+                results = await qcoll.search(
+                    client,
+                    collection=collection,
+                    vector=vector,
+                    limit=limit,
+                    query_filter=effective_filter,
+                    with_payload=with_payload,
+                )
+            return {**_fenced(_redacted(results, redact)), "count": len(results)}, len(results)
+
+        return await _audited_read("search_collection", collection, data_class, run)
 
     async def search_collection_by_text(
         collection: str,
@@ -133,46 +173,51 @@ def register_tools(
 
         The query is embedded via the server's configured OpenAI-compatible
         embeddings endpoint using the model that was used to vectorize this
-        collection (looked up in the meta collection). Requires read access.
+        collection (looked up in the meta collection). Requires read access,
+        and a data class of the collection at most the route class of the
+        request.
         """
         if not query.strip():
             raise ToolError("query must be a non-empty string")
-        token = _require_access(collection, "r")
+        token = await _require_read(collection, "search_collection_by_text")
+        data_class = await _guard_class(collection, "search_collection_by_text")
 
-        meta = await _fetch_collection_meta(collection)
-        model_name = meta.get("embedding_model")
-        if not isinstance(model_name, str) or not model_name:
-            raise ToolError(
-                f"collection '{collection}' has no embedding_model recorded in "
-                f"'{meta_collection}' — re-run bootstrap to populate it"
+        async def run() -> tuple[dict[str, Any], int]:
+            meta = await _fetch_collection_meta(collection)
+            model_name = meta.get("embedding_model")
+            if not isinstance(model_name, str) or not model_name:
+                raise ToolError(
+                    f"collection '{collection}' has no embedding_model recorded in "
+                    f"'{meta_collection}' — re-run bootstrap to populate it"
+                )
+
+            vector = await _embed_text(query, model=model_name, data_class=data_class)
+            expected_dim = meta.get("vector_dimension")
+            if isinstance(expected_dim, int) and expected_dim != len(vector):
+                raise ToolError(
+                    f"embedding endpoint returned a vector of size {len(vector)} but "
+                    f"collection '{collection}' was indexed with size {expected_dim}; "
+                    f"check that EMBEDDING_API_URL serves model '{model_name}'"
+                )
+
+            effective_filter, deny_all, redact = await _read_filter(
+                token, collection, query_filter
             )
+            if deny_all:
+                return {**_fenced([]), "count": 0}, 0
 
-        vector = await _embed_text(query, model=model_name)
-        expected_dim = meta.get("vector_dimension")
-        if isinstance(expected_dim, int) and expected_dim != len(vector):
-            raise ToolError(
-                f"embedding endpoint returned a vector of size {len(vector)} but "
-                f"collection '{collection}' was indexed with size {expected_dim}; "
-                f"check that EMBEDDING_API_URL serves model '{model_name}'"
-            )
+            async with qdrant_client(qdrant_url, token.token) as client:
+                results = await qcoll.search(
+                    client,
+                    collection=collection,
+                    vector=vector,
+                    limit=limit,
+                    query_filter=effective_filter,
+                    with_payload=with_payload,
+                )
+            return {**_fenced(_redacted(results, redact)), "count": len(results)}, len(results)
 
-        effective_filter, deny_all, redact = await _read_filter(
-            token, collection, query_filter
-        )
-        if deny_all:
-            return {"results": [], "count": 0}
-
-        async with qdrant_client(qdrant_url, token.token) as client:
-            results = await qcoll.search(
-                client,
-                collection=collection,
-                vector=vector,
-                limit=limit,
-                query_filter=effective_filter,
-                with_payload=with_payload,
-            )
-        results = _redacted(results, redact)
-        return {"results": results, "count": len(results)}
+        return await _audited_read("search_collection_by_text", collection, data_class, run)
 
     async def scroll_collection(
         collection: str,
@@ -188,24 +233,31 @@ def register_tools(
         which / how many documents are in collection X?" questions where there
         is no search query. Pass the returned ``next_offset`` back in to page
         through the whole collection; a ``null`` ``next_offset`` means the last
-        page was reached. Requires read access.
+        page was reached. Requires read access, and a data class of the
+        collection at most the route class of the request.
         """
-        token = _require_access(collection, "r")
-        effective_filter, deny_all, redact = await _read_filter(
-            token, collection, query_filter
-        )
-        if deny_all:
-            return {"results": [], "next_offset": None}
-        async with qdrant_client(qdrant_url, token.token) as client:
-            results, next_offset = await qcoll.scroll(
-                client,
-                collection=collection,
-                limit=limit,
-                offset=offset,
-                query_filter=effective_filter,
-                with_payload=with_payload,
+        token = await _require_read(collection, "scroll_collection")
+        data_class = await _guard_class(collection, "scroll_collection")
+
+        async def run() -> tuple[dict[str, Any], int]:
+            effective_filter, deny_all, redact = await _read_filter(
+                token, collection, query_filter
             )
-        return {"results": _redacted(results, redact), "next_offset": next_offset}
+            if deny_all:
+                return {**_fenced([]), "next_offset": None}, 0
+            async with qdrant_client(qdrant_url, token.token) as client:
+                results, next_offset = await qcoll.scroll(
+                    client,
+                    collection=collection,
+                    limit=limit,
+                    offset=offset,
+                    query_filter=effective_filter,
+                    with_payload=with_payload,
+                )
+            answer = _fenced(_redacted(results, redact))
+            return {**answer, "next_offset": next_offset}, len(results)
+
+        return await _audited_read("scroll_collection", collection, data_class, run)
 
     async def list_documents(
         collection: str,
@@ -221,37 +273,53 @@ def register_tools(
         (which returns individual chunks and must not be deduplicated by hand),
         the result here is already deduplicated. Each entry is
         ``{"source": <file>, "chunks": <number of points>}``. Requires read
-        access.
+        access, and a data class of the collection at most the route class of
+        the request.
         """
-        token = _require_access(collection, "r")
-        effective_filter, deny_all, _ = await _read_filter(token, collection, query_filter)
-        if deny_all:
-            return {"documents": [], "count": 0}
-        async with qdrant_client(qdrant_url, token.token) as client:
-            try:
-                hits = await qcoll.facet(
-                    client,
-                    collection=collection,
-                    key="source",
-                    facet_filter=effective_filter,
-                    limit=limit,
-                )
-            except UnexpectedResponse as exc:
-                # Faceting needs a payload index on `source`. Create it once with
-                # the server's global-manage service token (the caller may be
-                # read-only) and retry; a non-index 400 resurfaces on the retry.
-                if exc.status_code != 400 or b"index" not in exc.content:
-                    raise
-                await _ensure_facet_index(collection, "source")
-                hits = await qcoll.facet(
-                    client,
-                    collection=collection,
-                    key="source",
-                    facet_filter=effective_filter,
-                    limit=limit,
-                )
-        documents = [{"source": h["value"], "chunks": h["count"]} for h in hits]
-        return {"documents": documents, "count": len(documents)}
+        token = await _require_read(collection, "list_documents")
+        data_class = await _guard_class(collection, "list_documents")
+
+        async def run() -> tuple[dict[str, Any], int]:
+            effective_filter, deny_all, _ = await _read_filter(token, collection, query_filter)
+            if deny_all:
+                return {"documents": [], "count": 0}, 0
+            async with qdrant_client(qdrant_url, token.token) as client:
+                try:
+                    hits = await qcoll.facet(
+                        client,
+                        collection=collection,
+                        key="source",
+                        facet_filter=effective_filter,
+                        limit=limit,
+                    )
+                except UnexpectedResponse as exc:
+                    # Faceting needs a payload index on `source`. Create it once
+                    # with the server's global-manage service token (the caller
+                    # may be read-only) and retry; a non-index 400 resurfaces on
+                    # the retry.
+                    if exc.status_code != 400 or b"index" not in exc.content:
+                        raise
+                    await _ensure_facet_index(collection, "source")
+                    hits = await qcoll.facet(
+                        client,
+                        collection=collection,
+                        key="source",
+                        facet_filter=effective_filter,
+                        limit=limit,
+                    )
+            # A source is a stored value like any payload: it is cleaned of
+            # control tokens, but not wrapped, so it can be passed back in a filter.
+            fence = Fence(fence_fields) if fence_on else None
+            documents = [
+                {
+                    "source": fence.value(h["value"]) if fence else h["value"],
+                    "chunks": h["count"],
+                }
+                for h in hits
+            ]
+            return {"documents": documents, "count": len(documents)}, len(documents)
+
+        return await _audited_read("list_documents", collection, data_class, run)
 
     async def upsert_points(
         collection: str,
@@ -399,7 +467,7 @@ def register_tools(
         other than ``'*'``. On an identity collection the stored ``doc_policy``
         carries the marker ``identity_filter`` (see ``auth/identity.py``).
         """
-        token = _require_admin()
+        token = await _require_admin_audited("grant_access", "write", role, collection)
         problem = holder_error(role)
         if problem is not None:
             raise ToolError(f"invalid_input: role: {problem}")
@@ -457,6 +525,7 @@ def register_tools(
             collection,
             access,
         )
+        await _audit("grant_access", "write", "allowed", ref=_grant_ref(role, collection))
         return {"granted": {**entry.model_dump(), "holder_type": kind}}
 
     async def revoke_access(role: str, collection: str) -> dict[str, Any]:
@@ -470,7 +539,7 @@ def register_tools(
         If the ACL collection itself doesn't exist, returns
         ``{"removed": false}``.
         """
-        token = _require_admin()
+        token = await _require_admin_audited("revoke_access", "delete", role, collection)
         if not role.strip() or not collection.strip():
             raise ToolError("role and collection must be non-empty strings")
         point_id = acl_point_id(role, collection)
@@ -493,7 +562,46 @@ def register_tools(
             role,
             collection,
         )
+        await _audit("revoke_access", "delete", "allowed", ref=_grant_ref(role, collection))
         return {"removed": True}
+
+    async def set_collection_class(collection: str, data_class: str) -> dict[str, Any]:
+        """Set the data class of ``collection``. Admin only.
+
+        The class is stored as ``data_class`` in the collection's entry of the
+        metadata collection; the other fields of the entry are kept. Content of
+        the collection then reaches a request only while its route class is at
+        least this class. A collection without a class is ``internal``.
+        """
+        token = await _require_admin_audited("set_collection_class", "write", None, collection)
+        if collection in system_collections:
+            raise ToolError(f"the system collection '{collection}' has no data class")
+        if collection not in await _existing_collections():
+            raise ToolError(f"collection '{collection}' does not exist")
+        previous = collection_class(await _read_meta(collection))
+        async with qdrant_client(qdrant_url, token.token) as client:
+            await qmeta.write_data_class(
+                client,
+                meta_collection=meta_collection,
+                collection_name=collection,
+                data_class=data_class,
+            )
+        claims = _require_claims()
+        logger.warning(
+            "CLASS.set sub=%s collection=%s from=%s to=%s",
+            claims.sub,
+            collection,
+            previous,
+            data_class,
+        )
+        await _audit(
+            "set_collection_class",
+            "write",
+            "allowed",
+            ref=object_ref("collection", collection),
+            data_class=data_class,
+        )
+        return {"collection": collection, "data_class": data_class, "previous": previous}
 
     async def refresh_acl() -> dict[str, Any]:
         """Force a reload of the in-memory ACL cache. Admin only."""
@@ -533,6 +641,170 @@ def register_tools(
         )
 
     # --------------------- helpers (scoped to closure) --------------------
+
+    def _route_class() -> str:
+        """The route class of this request (header, default, ceiling)."""
+        header = get_http_request().headers.get(ROUTE_CLASS_HEADER)
+        return route_class(header, default=default_route_class, ceiling=max_route_class)
+
+    async def _audit(
+        operation: str,
+        effect: Effect,
+        result: Result,
+        *,
+        ref: dict[str, str] | None = None,
+        data_class: str | None = None,
+        count: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        if not audit_log.enabled:
+            return
+        request = get_http_request()
+        claims = getattr(request.state, STATE_CLAIMS, None)
+        if not isinstance(claims, OIDCClaims):
+            return
+        await audit_log.record(
+            build_row(
+                writer=audit_log.writer,
+                claims=claims,
+                correlation=correlation_id(request.headers.get(_CORRELATION_HEADER)),
+                operation=operation,
+                effect=effect,
+                result=result,
+                ref=ref,
+                data_class=data_class,
+                count=count,
+                error_code=error_code,
+            )
+        )
+
+    async def _require_read(collection: str, operation: str) -> QdrantToken:
+        """``_require_access(collection, "r")`` that leaves a row when it refuses."""
+        try:
+            return _require_access(collection, "r")
+        except ToolError:
+            await _audit(operation, "read", "denied", ref=object_ref("collection", collection),
+                         error_code="forbidden")  # fmt: skip
+            raise
+
+    def _grant_ref(role: str, collection: str) -> dict[str, str] | None:
+        """The grant as ``<role>/<collection>``; the role alone for a global grant."""
+        return object_ref("acl_grant", f"{role}/{collection}") or object_ref("acl_grant", role)
+
+    async def _require_admin_audited(
+        operation: str, effect: Effect, role: str | None, collection: str
+    ) -> QdrantToken:
+        """``_require_admin`` that leaves a row when it refuses.
+
+        ``role`` names the grant asked for; without it the object is the collection.
+        """
+        try:
+            return _require_admin()
+        except ToolError:
+            ref = (
+                _grant_ref(role, collection)
+                if role is not None
+                else object_ref("collection", collection)
+            )
+            await _audit(operation, effect, "denied", ref=ref, error_code="forbidden")
+            raise
+
+    async def _read_meta(collection: str) -> dict[str, Any] | None:
+        """The meta entry of ``collection`` via a service token; ``None`` when absent.
+
+        A metadata collection or entry that does not exist means no class was
+        set. Any other failure refuses the call: the class is then unknown.
+        """
+        try:
+            async with qdrant_client(qdrant_url, service_token_factory()) as client:
+                return await qmeta.read_meta(
+                    client, meta_collection=meta_collection, collection_name=collection
+                )
+        except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+            logger.warning(
+                "Could not read the data class of collection '%s': %s",
+                collection,
+                exc.__class__.__name__,
+            )
+            raise ToolError(
+                f"the data class of collection '{collection}' cannot be read; try again"
+            ) from None
+
+    async def _classes_of(collections: list[str]) -> dict[str, str]:
+        """The data class of each collection, read in one call."""
+        if not collections:
+            return {}
+        ids = {qmeta.meta_point_id(name): name for name in collections}
+        try:
+            async with qdrant_client(qdrant_url, service_token_factory()) as client:
+                points = await client.retrieve(
+                    collection_name=meta_collection,
+                    ids=list(ids),
+                    with_payload=True,
+                    with_vectors=False,
+                )
+        except UnexpectedResponse as exc:
+            if exc.status_code != 404:
+                raise
+            points = []
+        found = {
+            ids[str(point.id)]: dict(point.payload or {})
+            for point in points
+            if str(point.id) in ids
+        }
+        return {name: collection_class(found.get(name)) for name in collections}
+
+    async def _guard_class(collection: str, operation: str) -> str:
+        """The class of ``collection``; refused when above the route class."""
+        data_class = collection_class(await _read_meta(collection))
+        route = _route_class()
+        if exceeds(data_class, route):
+            claims = _require_claims()
+            logger.warning(
+                "CLASS.deny sub=%s collection=%s class=%s route_class=%s",
+                claims.sub,
+                collection,
+                data_class,
+                route,
+            )
+            await _audit(
+                operation,
+                "read",
+                "denied",
+                ref=object_ref("collection", collection),
+                data_class=data_class,
+                error_code=CLASS_EXCEEDED,
+            )
+            raise ToolError(
+                f"{CLASS_EXCEEDED}: collection '{collection}' holds data of class "
+                f"'{data_class}', above the route class '{route}' of this request"
+            )
+        return data_class
+
+    async def _audited_read(
+        operation: str,
+        collection: str,
+        data_class: str,
+        run: Callable[[], Awaitable[tuple[dict[str, Any], int]]],
+    ) -> dict[str, Any]:
+        """Run a read and leave its row: the hit count, never a query or content."""
+        ref = object_ref("collection", collection)
+        try:
+            answer, count = await run()
+        except Exception as exc:
+            code = "invalid_input" if str(exc).startswith("invalid_input") else "read_failed"
+            await _audit(operation, "read", "error", ref=ref, data_class=data_class,
+                         error_code=code)  # fmt: skip
+            raise
+        await _audit(operation, "read", "allowed", ref=ref, data_class=data_class, count=count)
+        return answer
+
+    def _fenced(results: list[dict[str, Any]]) -> dict[str, Any]:
+        """``{results}`` with every hit fenced, and the marker in ``fence``."""
+        if not fence_on:
+            return {"results": results}
+        fence = Fence(fence_fields)
+        return {"results": fence.hits(results), "fence": fence.describe()}
 
     def _identity_applies(token: QdrantToken, collection: str) -> bool:
         """True when reads of ``collection`` by this caller are identity-filtered."""
@@ -657,9 +929,13 @@ def register_tools(
             )
         return meta
 
-    async def _embed_text(query: str, *, model: str) -> list[float]:
-        """POST to the OpenAI-compatible embeddings endpoint."""
-        headers = {"Content-Type": "application/json"}
+    async def _embed_text(query: str, *, model: str, data_class: str) -> list[float]:
+        """POST to the OpenAI-compatible embeddings endpoint.
+
+        The class of the collection goes along, so the model gateway can judge
+        the call against the class of the embedding route.
+        """
+        headers = {"Content-Type": "application/json", EMBEDDING_CLASS_HEADER: data_class}
         if embedding_api_key:
             headers["Authorization"] = f"Bearer {embedding_api_key}"
         payload = {"model": model, "input": query}
@@ -705,6 +981,7 @@ def register_tools(
         grant_access,
         revoke_access,
         refresh_acl,
+        set_collection_class,
         describe_access,
         check_access,
     ]
@@ -712,7 +989,10 @@ def register_tools(
     if missing:  # pragma: no cover - a declared operation without a tool is a bug
         raise RuntimeError(f"declared operations without a tool: {sorted(missing)}")
     for fn in tools:
-        mcp.add_tool(declared_tool(fn))
+        tool = declared_tool(fn)
+        if fence_on and fn.__name__ in FENCED_TOOLS:
+            tool.description = (tool.description or "") + DESCRIPTION_NOTE
+        mcp.add_tool(tool)
 
 
 # ---------------------------- helpers ----------------------------
