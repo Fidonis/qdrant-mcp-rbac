@@ -505,23 +505,6 @@ def register_tools(
 
     # --------------------- helpers (scoped to closure) --------------------
 
-    async def _audit(
-        operation: str,
-        effect: str,
-        result: str,
-        *,
-        ref: dict[str, str] | None = None,
-        data_class: str | None = None,
-        count: int | None = None,
-        error_code: str | None = None,
-    ) -> None:
-        """One papaia.audit/1 row (0.6.0); never a query, text or payload.
-
-        Seam: the audit log of releases/0.6.0 replaces this pass-through. Until
-        then a refusal of the calling client is visible in the server log only
-        (``CLIENT.deny``).
-        """
-
     def _identity_applies(token: QdrantToken, collection: str) -> bool:
         """True when reads of ``collection`` by this caller are identity-filtered."""
         if token.has_global_manage:
@@ -677,6 +660,23 @@ def register_tools(
         if not isinstance(embedding, list) or not embedding:
             raise ToolError("embedding endpoint returned an empty vector")
         return [float(x) for x in embedding]
+
+    async def _audit(
+        operation: str,
+        effect: str,
+        result: str,
+        *,
+        ref: dict[str, str] | None = None,
+        data_class: str | None = None,
+        count: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        """One papaia.audit/1 row (0.6.0); never a query, text or payload.
+
+        Seam: the audit log of releases/0.6.0 replaces this pass-through. Until
+        then a refusal of the calling client is visible in the server log only
+        (``CLIENT.deny``).
+        """
 
     # ------------------------- registration -------------------------
 
