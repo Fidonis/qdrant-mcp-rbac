@@ -3,7 +3,13 @@
 Each data collection gets exactly one point in this collection describing
 the embedding configuration used at ingestion time:
 
-    {"collection": "<name>", "embedding_model": "<model>", "vector_dimension": <int>}
+    {"collection": "<name>", "embedding_model": "<model>", "vector_dimension": <int>,
+     "data_class": "<class>"}
+
+``data_class`` is optional; a collection without it is ``internal``
+(:mod:`auth.data_class`). Writers of the entry must merge their fields with
+``set_payload`` or keep ``data_class`` when they replace the point, or a
+re-ingest silently lowers the class.
 
 The MCP server reads this entry before embedding a text query so it can use
 the same model that produced the collection's vectors. Bootstrap writes it
@@ -38,18 +44,21 @@ def meta_point_id(collection_name: str) -> str:
 
 
 def make_meta_point(
-    collection_name: str, *, embedding_model: str, vector_dimension: int
+    collection_name: str,
+    *,
+    embedding_model: str,
+    vector_dimension: int,
+    data_class: str | None = None,
 ) -> PointStruct:
     """Build the point used to upsert the meta entry for ``collection_name``."""
-    return PointStruct(
-        id=meta_point_id(collection_name),
-        vector=META_VECTOR,
-        payload={
-            "collection": collection_name,
-            "embedding_model": embedding_model,
-            "vector_dimension": vector_dimension,
-        },
-    )
+    payload: dict[str, Any] = {
+        "collection": collection_name,
+        "embedding_model": embedding_model,
+        "vector_dimension": vector_dimension,
+    }
+    if data_class is not None:
+        payload["data_class"] = data_class
+    return PointStruct(id=meta_point_id(collection_name), vector=META_VECTOR, payload=payload)
 
 
 async def ensure_meta_collection(
@@ -90,3 +99,41 @@ async def read_meta(
         return None
     payload = points[0].payload or {}
     return dict(payload) if payload else None
+
+
+async def write_data_class(
+    client: AsyncQdrantClient,
+    *,
+    meta_collection: str,
+    collection_name: str,
+    data_class: str,
+) -> None:
+    """Set ``data_class`` in the meta entry, keeping every other field.
+
+    An existing entry is merged with ``set_payload``; without one, an entry
+    holding only the collection name and the class is created.
+    """
+    await ensure_meta_collection(client, meta_collection=meta_collection)
+    point_id = meta_point_id(collection_name)
+    existing = await client.retrieve(
+        collection_name=meta_collection, ids=[point_id], with_payload=False, with_vectors=False
+    )
+    if existing:
+        await client.set_payload(
+            collection_name=meta_collection,
+            payload={"data_class": data_class},
+            points=[point_id],
+            wait=True,
+        )
+        return
+    await client.upsert(
+        collection_name=meta_collection,
+        points=[
+            PointStruct(
+                id=point_id,
+                vector=META_VECTOR,
+                payload={"collection": collection_name, "data_class": data_class},
+            )
+        ],
+        wait=True,
+    )

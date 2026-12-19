@@ -63,6 +63,8 @@ TOOLS_07: dict[str, dict[str, bool]] = {
         "query_filter": False, "with_payload": False,
     },
 }
+# Added in 0.6.0.
+ADDED_06 = {"set_collection_class"}
 
 
 @pytest.fixture
@@ -77,8 +79,8 @@ def test_declaration_names_every_tool_once() -> None:
     assert data["entry"] == "qdrant.collections"
     assert data["audience"] == "mcp-qdrant"
     names = [op["name"] for op in data["operations"]]
-    assert len(names) == len(set(names)) == 14 + len(TOOLS_07) + len(TOOLS_TEXT)
-    assert set(names) == set(TOOLS_04) | STANDARD | set(TOOLS_07) | set(TOOLS_TEXT)
+    assert len(names) == len(set(names)) == 15 + len(TOOLS_07) + len(TOOLS_TEXT)
+    assert set(names) == set(TOOLS_04) | STANDARD | ADDED_06 | set(TOOLS_07) | set(TOOLS_TEXT)
 
 
 async def test_tools_list_reports_exactly_the_declared_operations(
@@ -282,7 +284,11 @@ async def test_the_tools_of_04_answer(mcp_client: Any, monkeypatch: pytest.Monke
     async with mcp_client([ADMIN_ROLE], collections=["c"]) as (mcp, qdrant):
         monkeypatch.setattr(httpx, "AsyncClient", _Embeddings)
         answers = {name: structured(await mcp.call(name, arguments)) for name, arguments in calls}
-    assert answers["list_collections"] == {"collections": ["c"]}
+    assert answers["list_collections"] == {
+        "collections": ["c"],
+        "data_classes": {"c": "internal"},
+        "route_class": "internal",
+    }
     assert answers["search_collection"]["count"] == 1
     assert answers["search_collection_by_text"]["count"] == 1
     assert answers["list_documents"] == {"documents": [{"source": "a.md", "chunks": 2}], "count": 1}

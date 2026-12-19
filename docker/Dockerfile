@@ -17,6 +17,9 @@ WORKDIR /build
 # Copy only the dependency manifests first so this layer stays cached when
 # application code changes but dependencies do not.
 COPY src/pyproject.toml src/uv.lock ./
+# The papaia kit is installed from its vendored wheel (src/kit.lock), not
+# from an index.
+COPY src/vendor ./vendor
 
 # --frozen fails the build if uv.lock is out of sync with pyproject.toml,
 # guaranteeing the image is built against pinned, reproducible versions.
@@ -58,7 +61,12 @@ RUN apt-get update \
 # uid and gid stay 999, the ids the system account had before, and USER names
 # them as numbers so a runtime can tell that the user is not root.
 RUN groupadd --system --gid 999 app \
-    && useradd --system --uid 999 --gid app --home-dir /app --shell /usr/sbin/nologin app
+    && useradd --system --uid 999 --gid app --home-dir /app --shell /usr/sbin/nologin app \
+    && install -d -o 999 -g 999 -m 0700 /var/lib/qdrant-mcp-rbac
+
+# The audit outbox (AUDIT_OUTBOX_PATH) belongs on a volume mounted here; a new
+# named volume takes over the owner and mode of this folder.
+VOLUME ["/var/lib/qdrant-mcp-rbac"]
 
 WORKDIR /app
 

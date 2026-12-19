@@ -6,9 +6,11 @@ import base64
 import dataclasses
 import io
 import json
+import sqlite3
 import zipfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -18,6 +20,7 @@ from fakes.embeddings import Embeddings
 from fakes.files import BUILDERS, docx, file_arg, odt, pdf
 from fastmcp.exceptions import ToolError
 from mcp.server.streamable_http_manager import DEFAULT_MAX_REQUEST_BODY_SIZE
+from papaia_kit.audit import validate_event
 from test_personal import OWN, PERSONAL_SETTINGS, PersonalQdrant, _hooks, _tool
 
 import mcp_app.tools
@@ -281,6 +284,33 @@ async def test_a_refused_file_leaves_a_row_without_name_or_content(
         ("add_personal_document", "write", "error", "extraction_failed", OWN),
     ]
     assert SECRET_NAME not in repr(rows) and "alpha" not in repr(rows)
+
+
+async def test_refused_files_are_written_as_valid_audit_rows(
+    mcp_client: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    outbox = tmp_path / "outbox.sqlite3"
+    FakeTika(status=503).install(monkeypatch)
+    async with personal_mcp(mcp_client, monkeypatch,
+                            audit_outbox_path=str(outbox)) as (mcp, qdrant, _):
+        wrong = await mcp.call("add_personal_document", {
+            "file": file_arg(SECRET_NAME, docx("alpha"), PDF)})
+        failed = await mcp.call("add_personal_document", {
+            "file": file_arg(SECRET_NAME, pdf("alpha"), PDF)})
+    assert error_text(wrong).startswith("unsupported_file")
+    assert error_text(failed).startswith("extraction_failed")
+    assert qdrant.called("upsert") == []
+    with sqlite3.connect(outbox) as conn:
+        bodies = [json.loads(b) for (b,) in conn.execute(
+            "SELECT body FROM audit_outbox ORDER BY source_seq")]
+        dump = "\n".join(conn.iterdump())
+    for row in bodies:
+        validate_event(row)
+    assert [(r["result"], r["error_code"], r["object_ref"]) for r in bodies] == [
+        ("denied", "unsupported_file", {"type": "collection", "id": OWN}),
+        ("error", "extraction_failed", {"type": "collection", "id": OWN}),
+    ]
+    assert SECRET_NAME not in dump and "alpha" not in dump
 
 
 # ---------------------------------------------------------------------------

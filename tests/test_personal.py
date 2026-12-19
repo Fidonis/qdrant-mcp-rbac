@@ -95,7 +95,8 @@ async def test_listings_leave_personal_collections_out(mcp_client: Any) -> None:
         described = structured(await mcp.call("describe_access", {}))
         checked = structured(await mcp.call("check_access", {
             "resources": [{"type": "collection", "id": OWN}], "right": "read"}))
-    assert listed == {"collections": ["notes"]}
+    assert listed["collections"] == ["notes"]
+    assert list(listed["data_classes"]) == ["notes"]
     collections = [s for s in described["scopes"] if s["resource_type"] == "collection"]
     assert collections[0]["ids_or_pattern"] == ["notes"]
     assert checked["results"][0]["allowed"] is False
@@ -174,6 +175,7 @@ async def test_the_owner_filter_is_on_every_call(
 
         monkeypatch.setattr(mcp_app.tools, "qdrant_client", fake_client)
         endpoint = Embeddings().install(monkeypatch)
+        mcp.extra_headers = {"X-Papaia-Route-Class": "personal"}
         added = structured(await mcp.call("add_personal_document", {
             "text": "alpha beta " * 60, "document_id": "d1", "title": "Notes"}))
         listed = structured(await mcp.call("list_personal_documents", {}))
