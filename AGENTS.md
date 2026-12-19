@@ -35,6 +35,8 @@ qdrant-mcp-rbac/
 │   │   ├── operations.py   # Loads them; checks every call against its input schema
 │   │   ├── personal.py     # Personal tools: own documents, export and erase by subject
 │   │   ├── access.py       # describe_access / check_access: the caller's own rights
+│   │   ├── retrieval.py    # Paged documents, page citations, hybrid and keyword search, reranking
+│   │   ├── audit_ref.py    # Reversible object ids of audit rows (grants, collections)
 │   │   └── middleware.py   # ASGI auth middleware: validate token, derive JWT
 │   ├── qdrant/
 │   │   ├── client.py       # Per-request JWT-scoped async client factory
@@ -196,17 +198,24 @@ uv run pytest -q
 
 | File | What it covers |
 |---|---|
+| `tests/test_audit_ref.py` | Object ids of audit rows: reversible encoding of holders and collections, length fallback |
 | `tests/test_access.py` | `describe_access` / `check_access`: rights per access level, global manage, no grants, unknown and system collections |
 | `tests/test_doc_filter.py` | Document-level filter building and policy merging |
 | `tests/test_facet.py` | Faceting (document inventory via Qdrant facets) |
 | `tests/test_identity.py` | Identity filter: filter building, denied groups, guarded fields, the marker and what earlier releases make of it, the tools over MCP |
+| `tests/test_internal_jwks.py` | Signing keys from an internal JWKS or discovery URL, `iss` still the public issuer |
 | `tests/test_identity_qdrant.py` | Identity filter against a real Qdrant: per-caller results of every read tool, indexes, refused writes and filters, stored markers |
+| `tests/test_retrieval_qdrant.py` | Against a real Qdrant: hybrid fusion with server-side BM25, keyword search and full-text index, `read_document`, `search_my_collections`, each under the identity filter (skipped without one) |
 | `tests/test_jwt_builder.py` | Qdrant JWT minting: admin role, ACL grants, multi-grant merging |
 | `tests/test_middleware.py` | Auth middleware: missing token, `/health`, a person without grants |
 | `tests/test_oidc_validator.py` | OIDC validation: signature, expiry, audience, issuer, key rotation, algorithm confusion |
 | `tests/test_personal.py` | Personal collections: names, pieces, no generic tool or grant opens one, listings leave them out, the owner filter on every call, export and erase by subject audited |
 | `tests/test_documents_qdrant.py` | `upsert_documents` and personal collections against a real Qdrant (skipped without one) |
 | `tests/test_operations.py` | Declared operations: `tools/list` against `operations.json`, annotations, unchanged parameters, `invalid_input` refusals, every tool answering |
+| `tests/test_hybrid.py` | Hybrid query (rights filter on every prefetch), dense fallback, class header, keyword search, full-text index only for global manage |
+| `tests/test_my_collections.py` | `search_my_collections`: readable collections only, rights per collection, models, refusals, skips, rank fusion |
+| `tests/test_read_document.py` | `read_document`: order, paging, refusal, rights in every filter; page citations on hits |
+| `tests/test_rerank.py` | Reranking: order, N candidates to K, class header per request, fallback on errors and bad answers, off by default |
 | `tests/test_role_source.py` | `OIDC_ROLE_SOURCE`, `OIDC_ROLE_CLIENTS`, the groups claim, `m` grants only for `*` |
 | `tests/test_scroll.py` | Point scrolling with payload filters |
 | `tests/test_upsert_documents.py` | `upsert_documents`: embedding with the collection's model and class header, batches, refusals before anything is embedded |
@@ -299,6 +308,9 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
 | `OIDC_ISSUER_URL` | OIDC issuer URL; discovery at `{issuer}/.well-known/openid-configuration` |
 | `OIDC_AUDIENCE` | Expected `aud` claim value in incoming tokens |
 | `OIDC_JWKS_CACHE_TTL` | How long the discovery document and JWKS are cached, in seconds (default: 3600) |
+| `OIDC_JWKS_URL` / `OIDC_DISCOVERY_URL` | Internal addresses of the signing keys or the discovery document; `iss` is still checked against `OIDC_ISSUER_URL` (default: none) |
+| `SEARCH_HYBRID` / `SEARCH_TEXT_FIELD` | Hybrid search in collections with the sparse vector `text-sparse` (default on) and the payload field of the chunk text (default `text`) |
+| `RERANK_MODEL` / `RERANK_API_URL` / `RERANK_API_KEY` / `RERANK_CANDIDATES` / `RERANK_TIMEOUT` | Optional reranking of the text searches through a `/rerank` route (off without a model) |
 | `RBAC_ADMIN_ROLE` | Role that bypasses ACL entirely (default: `qdrant-admin`) |
 | `RBAC_ACL_COLLECTION` | Collection holding the role → grant mapping (default: `_rbac_acl`) |
 | `RBAC_ACL_CACHE_TTL` | How long the role → grant mapping is cached, in seconds (default: 60) |

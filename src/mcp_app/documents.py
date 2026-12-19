@@ -17,10 +17,13 @@ from typing import Any
 import httpx
 from fastmcp.exceptions import ToolError
 
+from .retrieval import CLASS_HEADER
+
 logger = logging.getLogger(__name__)
 
-# Sent with every embedding request (same header as the text search).
-CLASS_HEADER = "x-papaia-data-class"
+# Every embedding request names the data class in CLASS_HEADER, the header
+# of the text searches (one constant for both).
+
 # Payload field holding the embedded text, as in the ingest contract.
 TEXT_FIELD = "text"
 DEFAULT_CLASS = "internal"
