@@ -861,6 +861,42 @@
       }
     },
     {
+      "name": "set_collection_class",
+      "version": 1,
+      "effect": "write",
+      "retry": "idempotent",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "collection",
+          "data_class"
+        ],
+        "properties": {
+          "collection": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "data_class": {
+            "enum": [
+              "public",
+              "internal",
+              "partner_contact",
+              "personal",
+              "employee",
+              "confidential",
+              "special",
+              "professional_secret"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object"
+      }
+    },
+    {
       "name": "describe_access",
       "version": 1,
       "effect": "read",

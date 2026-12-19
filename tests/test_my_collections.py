@@ -7,11 +7,9 @@ from typing import Any
 import pytest
 from conftest import ADMIN_ROLE, FakeQdrant, error_text, structured
 from fakes.endpoints import Endpoints
-from fastmcp.exceptions import ToolError
 
 from auth.models import CollectionAccess, DocCondition, DocPolicy
 from auth.personal import OWNER_FIELD, collection_for
-from mcp_app import documents
 from mcp_app.retrieval import CLASS_HEADER, fuse_ranked
 from qdrant.meta import meta_point_id
 
@@ -159,6 +157,7 @@ async def test_without_grants_nothing_is_searched(mcp_client: Any, endpoints: En
         _world(qdrant)
         endpoints.install()
         answer = structured(await mcp.call("search_my_collections", {"query": "q"}))
+    answer.pop("fence")
     assert answer == {"results": [], "count": 0, "collections": [], "skipped": []}
     assert endpoints.requests == []
 
@@ -220,6 +219,7 @@ async def test_the_own_personal_collection_is_searched_and_marked(
     ):
         _personal(qdrant)
         endpoints.install()
+        mcp.extra_headers = {"X-Papaia-Route-Class": "personal"}
         answer = structured(await mcp.call("search_my_collections", {"query": "q"}))
     assert answer["collections"] == [OWN, "a"]
     assert answer["skipped"] == []
@@ -275,19 +275,9 @@ async def test_without_the_setting_personal_collections_are_not_looked_up(
 
 
 async def test_a_route_class_below_personal_skips_the_personal_collection(
-    mcp_client: Any, endpoints: Endpoints, monkeypatch: pytest.MonkeyPatch
+    mcp_client: Any, endpoints: Endpoints
 ) -> None:
-    # The class guard refuses a class above the route class of the request
-    # (release 0.6.0: class_exceeded); here it is made to refuse "personal".
-    class_of = documents.class_of
-
-    def guarded(meta: Any) -> str:
-        value = class_of(meta)
-        if value == "personal":
-            raise ToolError("class_exceeded: above the route class 'internal'")
-        return value
-
-    monkeypatch.setattr(documents, "class_of", guarded)
+    # Without the header the route class is internal, below "personal".
     async with mcp_client(["team"], _grants("a"), ["a"], settings=PERSONAL) as (mcp, qdrant):
         _personal(qdrant)
         endpoints.install()

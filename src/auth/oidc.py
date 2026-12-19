@@ -274,6 +274,7 @@ def _extract_claims(
         raise InvalidTokenError("Token has malformed role claims") from exc
     return OIDCClaims(
         sub=sub,
+        azp=payload.get("azp") if isinstance(payload.get("azp"), str) else None,
         email=payload.get("email"),
         email_verified=payload.get("email_verified") is True,
         preferred_username=payload.get("preferred_username"),

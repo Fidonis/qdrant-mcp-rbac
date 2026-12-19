@@ -5,8 +5,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from auth.data_class import class_ids, is_class
 
 _SRC_DIR = Path(__file__).resolve().parent
 
@@ -121,10 +123,43 @@ class Settings(BaseSettings):
     # the model recorded in its metadata entry.
     personal_embedding_model: str = ""
     # Data class recorded for a new personal collection.
-    personal_data_class: str = Field(default="personal", pattern=r"^[a-z][a-z_]{0,63}$")
+    personal_data_class: str = "personal"
     # Characters per piece of a personal document, and the overlap of pieces.
     personal_chunk_size: int = Field(default=2000, ge=200, le=20000)
     personal_chunk_overlap: int = Field(default=200, ge=0, le=10000)
+    # Data classes (auth/data_class.py). The route class of a request is the
+    # header X-Papaia-Route-Class; without it this default applies. Whatever a
+    # caller claims is capped at RBAC_MAX_ROUTE_CLASS. A collection whose class
+    # is above the route class serves no content to the request.
+    rbac_default_route_class: str = "internal"
+    rbac_max_route_class: str = "professional_secret"
+
+    # Fence (mcp_app/fence.py): wrap retrieved text in a per-request marker
+    # and strip chat template control tokens from it. On by default.
+    rbac_fence_results: bool = True
+    # Comma-separated payload fields that hold document text and are wrapped.
+    rbac_fence_fields: str = "text,content,page_content"
+
+    # papaia.audit/1 rows (mcp_app/audit.py). Without an outbox path no row
+    # is written. The source name is the common name of the certificate
+    # papaia-audit knows this server by.
+    audit_outbox_path: str | None = None
+    audit_source: str = Field(default="mcp-qdrant", pattern=r"^[a-z][a-z0-9-]{0,62}$")
+    audit_ingest_url: str = "https://papaia-audit:8443/v1/ingest"
+    # Folder holding client.crt, client.key and ca.crt of the source.
+    audit_tls_dir: str | None = None
+
+    @field_validator("rbac_default_route_class", "rbac_max_route_class", "personal_data_class")
+    @classmethod
+    def _known_class(cls, value: str) -> str:
+        if not is_class(value):
+            raise ValueError(f"must be one of {', '.join(class_ids())}")
+        return value
+
+    @field_validator("audit_outbox_path", "audit_tls_dir", mode="before")
+    @classmethod
+    def _empty_is_none(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
 
 
 def split_list(value: str) -> list[str]:
