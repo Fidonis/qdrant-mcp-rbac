@@ -73,3 +73,15 @@ def decode_grant(object_id: str) -> tuple[str, str | None]:
     """``(holder, collection)`` of a grant id; ``collection`` is ``None`` when left out."""
     holder, sep, collection = object_id.partition("/")
     return decode(holder), (decode(collection) if sep else None)
+
+
+def collection_ref(collection: str) -> dict[str, str] | None:
+    """The audit object ``{type: collection, id}`` of a collection; ``None`` when too long."""
+    object_id = collection_id(collection)
+    return {"type": "collection", "id": object_id} if object_id else None
+
+
+def grant_ref(holder: str, collection: str) -> dict[str, str] | None:
+    """The audit object ``{type: acl_grant, id}`` of a grant; ``None`` when too long."""
+    object_id = grant_id(holder, collection)
+    return {"type": "acl_grant", "id": object_id} if object_id else None

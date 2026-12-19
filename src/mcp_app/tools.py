@@ -44,7 +44,7 @@ from qdrant import collections as qcoll
 from qdrant import meta as qmeta
 from qdrant.client import qdrant_client
 
-from . import access, personal, retrieval
+from . import access, audit_ref, personal, retrieval
 from . import documents as docs
 from .middleware import STATE_CLAIMS, STATE_QDRANT_TOKEN
 from .operations import OPERATIONS, declared_tool
@@ -736,7 +736,7 @@ def register_tools(
         other than ``'*'``. On an identity collection the stored ``doc_policy``
         carries the marker ``identity_filter`` (see ``auth/identity.py``).
         """
-        token = _require_admin()
+        token = await _require_admin_audited("grant_access", "write", role, collection)
         if is_personal(collection):
             raise ToolError(
                 f"invalid_input: collection: '{collection}' is a personal collection; "
@@ -788,6 +788,7 @@ def register_tools(
             collection,
             access,
         )
+        await _audit("grant_access", "write", "allowed", ref=_grant_ref(role, collection))
         return {"granted": entry.model_dump()}
 
     async def revoke_access(role: str, collection: str) -> dict[str, Any]:
@@ -798,7 +799,7 @@ def register_tools(
         If the ACL collection itself doesn't exist, returns
         ``{"removed": false}``.
         """
-        token = _require_admin()
+        token = await _require_admin_audited("revoke_access", "delete", role, collection)
         if not role.strip() or not collection.strip():
             raise ToolError("role and collection must be non-empty strings")
         point_id = acl_point_id(role, collection)
@@ -821,6 +822,7 @@ def register_tools(
             role,
             collection,
         )
+        await _audit("revoke_access", "delete", "allowed", ref=_grant_ref(role, collection))
         return {"removed": True}
 
     async def refresh_acl() -> dict[str, Any]:
@@ -864,8 +866,10 @@ def register_tools(
     # fences retrieved text and writes a papaia.audit/1 row per read and per
     # change, through helpers of exactly these names and signatures. Until
     # 0.6.0 is merged forward they pass through. The forward merge keeps the
-    # 0.6.0 definitions and drops these; _collection_ref becomes
-    # object_ref("collection", ...) and _audit_hits one
+    # 0.6.0 definitions and drops these, except _collection_ref and
+    # _grant_ref: their ids are encoded (audit_ref), so a group path with a
+    # space or a non-ASCII character keeps its object (#121); 0.6.0's
+    # object_ref versions drop it. _audit_hits becomes one
     # _audit(..., "read", "allowed", ...) row.
 
     async def _audit(
@@ -881,8 +885,30 @@ def register_tools(
         """One papaia.audit/1 row (0.6.0); never a query, text or payload."""
 
     def _collection_ref(collection: str) -> dict[str, str] | None:
-        """The audit object of a collection (0.6.0: ``object_ref``)."""
-        return {"type": "collection", "id": collection}
+        """The audit object of a collection, its name encoded reversibly."""
+        return audit_ref.collection_ref(collection)
+
+    def _grant_ref(role: str, collection: str) -> dict[str, str] | None:
+        """The audit object of a grant: ``<holder>/<collection>``, encoded reversibly."""
+        return audit_ref.grant_ref(role, collection)
+
+    async def _require_admin_audited(
+        operation: str, effect: str, role: str | None, collection: str
+    ) -> QdrantToken:
+        """``_require_admin`` that leaves a row when it refuses.
+
+        ``role`` names the grant asked for; without it the object is the collection.
+        """
+        try:
+            return _require_admin()
+        except ToolError:
+            ref = (
+                _grant_ref(role, collection)
+                if role is not None
+                else _collection_ref(collection)
+            )
+            await _audit(operation, effect, "denied", ref=ref, error_code="forbidden")
+            raise
 
     async def _require_read(collection: str, operation: str) -> QdrantToken:
         """``r`` on ``collection``; 0.6.0 also records a refusal."""
