@@ -32,6 +32,7 @@ qdrant-mcp-rbac/
 │   │   ├── operations.json # Declared operations of catalog entry qdrant.collections
 │   │   ├── operations.py   # Loads them; checks every call against its input schema
 │   │   ├── access.py       # describe_access / check_access: the caller's own rights
+│   │   ├── client_effects.py # Effects released per calling client (azp)
 │   │   └── middleware.py   # ASGI auth middleware: validate token, derive JWT
 │   ├── qdrant/
 │   │   ├── client.py       # Per-request JWT-scoped async client factory
@@ -193,6 +194,7 @@ uv run pytest -q
 | File | What it covers |
 |---|---|
 | `tests/test_access.py` | `describe_access` / `check_access`: rights per access level, global manage, no grants, unknown and system collections |
+| `tests/test_client_effects.py` | Effects per calling client: one client effect per tool, settings and file formats, reload and fail-closed file, refusals before the input check, a reading client with an admin or `rw` person, unknown clients and strict mode, no configuration |
 | `tests/test_doc_filter.py` | Document-level filter building and policy merging |
 | `tests/test_facet.py` | Faceting (document inventory via Qdrant facets) |
 | `tests/test_identity.py` | Identity filter: filter building, denied groups, guarded fields, the marker and what earlier releases make of it, the tools over MCP |
@@ -243,6 +245,8 @@ papaia core declares for its profile `rag` in `src/ai/rag/exposes.yaml`
 entry: its `id` as `entry`, its `audience`, and per operation `name`, `version`,
 `effect`, `retry`, `input_schema` and `output_schema`, unchanged and in the
 declared order, written as JSON with two-space indent and a final newline.
+`client_effects` is this server's own: the effect each tool needs from the
+calling client (`r`, `w`, `d` or `manage`), kept when the file is regenerated.
 Regenerate it from `src/` with the papaia checkout next to this repository:
 
 ```bash
@@ -252,7 +256,9 @@ import json, sys, yaml
 exposes = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["exposes"]
 entry = next(e for e in exposes if e["id"] == "qdrant.collections")
 keys = ("name", "version", "effect", "retry", "input_schema", "output_schema")
+old = json.load(open("mcp_app/operations.json", encoding="utf-8"))
 data = {"entry": entry["id"], "audience": entry["audience"],
+        "client_effects": old["client_effects"],
         "operations": [{k: op[k] for k in keys} for op in entry["operations"]]}
 with open("mcp_app/operations.json", "w", encoding="utf-8", newline="\n") as f:
     f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
@@ -264,7 +270,10 @@ input schema before the tool runs (`mcp_app/operations.py`). A new tool is first
 declared there; then add its function to `register_tools()` in
 `mcp_app/tools.py` and to its `tools` list, where `declared_tool()` registers it
 under its declared name. Its parameters must accept everything the declared
-schema accepts.
+schema accepts. Give it a client effect in `client_effects` (`r` for reads, `w`
+for writes, `d` for deletes, `manage` for admin tools): the server refuses to
+start while a declared operation has none, so no tool is callable by every
+client.
 
 ### ACL cache invalidation
 
@@ -303,6 +312,10 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
 | `RBAC_IDENTITY_USER_FIELD` / `RBAC_IDENTITY_USER_CLAIM` | Payload field listing the persons and the claim it is matched against (default: `acl_users`, `preferred_username`) |
 | `RBAC_IDENTITY_GROUP_FIELD` | Payload field listing the groups (default: `acl_groups`) |
 | `RBAC_IDENTITY_GROUP_DENYLIST` | Glob patterns of groups that never count |
+| `RBAC_CLIENT_EFFECTS_FILE` | JSON file with the effects per calling client (`azp`), rendered by the platform from its pairings; re-read when replaced |
+| `RBAC_CLIENT_EFFECTS` | Clients configured with the server, `client=letters` (e.g. `librechat=rwd,admin-ui=rwdm`); wins over the file |
+| `RBAC_UNKNOWN_CLIENT_EFFECTS` | Letters for a client named nowhere and a token without `azp` (default: `r`) |
+| `RBAC_CLIENT_EFFECTS_STRICT` | `true`: a client named nowhere gets no effect |
 
 ---
 
@@ -320,4 +333,8 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
   `extra="forbid"`, and a stored `doc_policy` without the marker must keep the
   exact shape earlier releases and other writers of the ACL collection use (no
   `identity_filter` key).
+- **Client effects are fail-closed.** The client check runs in
+  `DeclaredTool.run()` before the input check and before any shortcut for
+  global manage. A missing or invalid client effects file releases nothing and
+  is never replaced by an earlier copy; `manage` never implies `r`, `w` or `d`.
 - **Copyleft dependencies are not accepted.** The CI license-check workflow rejects runtime dependencies under GPL, LGPL, AGPL, EUPL, and similar licences; a package offering several licences passes when one of them is permissive. See `CONTRIBUTING.md` for the full list.

@@ -194,7 +194,8 @@ def mcp_client(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Any]:
     ``roles`` are the caller's realm roles, ``grants`` the ACL mapping
     (role -> grants) and ``collections`` the collections Qdrant holds.
     ``user`` and ``groups`` set the caller's ``preferred_username`` and
-    groups; ``settings`` overrides fields of :func:`make_settings`.
+    groups, ``azp`` the calling client; ``settings`` overrides fields of
+    :func:`make_settings`.
     """
 
     @asynccontextmanager
@@ -206,9 +207,11 @@ def mcp_client(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Any]:
         user: str | None = None,
         groups: Iterable[str] = (),
         settings: dict[str, Any] | None = None,
+        azp: str | None = None,
     ) -> AsyncIterator[tuple[McpClient, FakeQdrant]]:
         claims = OIDCClaims(
             sub="sub-test",
+            azp=azp,
             preferred_username=user,
             realm_roles=list(roles),
             groups=list(groups),

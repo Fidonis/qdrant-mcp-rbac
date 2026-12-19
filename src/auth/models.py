@@ -20,6 +20,9 @@ class OIDCClaims(BaseModel):
     """Subset of OIDC token claims relevant to authorization decisions."""
 
     sub: str
+    # Authorized party: the client the token was issued to. It selects the
+    # effects released for the calling client (mcp_app/client_effects.py).
+    azp: str | None = None
     email: str | None = None
     email_verified: bool = False
     preferred_username: str | None = None
