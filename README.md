@@ -73,6 +73,13 @@ then its `jwks_uri`):
   provider does not reject freshly issued tokens.
 - **Key rotation**: keys are cached for `OIDC_JWKS_CACHE_TTL` seconds. A token
   with an unknown `kid` triggers exactly one JWKS refresh before it is rejected.
+- **Internal key address**: where the server has no route to the public issuer
+  URL, `OIDC_JWKS_URL` names an internal address of the keys (for Keycloak
+  `http://keycloak:8080/realms/<realm>/protocol/openid-connect/certs`); no
+  discovery document is read then. `OIDC_DISCOVERY_URL` instead names an
+  internal address of the discovery document, whose `jwks_uri` is used. With
+  either setting `iss` must equal `OIDC_ISSUER_URL` exactly as configured; the
+  `issuer` of an internal document is never trusted.
 - Roles are read from `realm_access.roles` and from every `resource_access.<client>.roles`
   by default. `OIDC_ROLE_SOURCE=realm` reads only the realm roles, `client` only the
   client roles; `OIDC_ROLE_CLIENTS` limits the client roles to the named clients.
@@ -319,6 +326,127 @@ them unfiltered; the server logs them when the ACL loads, and calling
 `grant_access` again for them adds the marker. Writers of the ACL collection
 other than this server must keep `doc_policy` as stored.
 
+### Personal collections
+
+Every person can keep documents that only they can read, in a personal
+collection named after the token subject: `personal-<SHA-256 of sub, hex>`.
+
+- **Created on first use.** The first `add_personal_document` creates the
+  collection with `PERSONAL_EMBEDDING_MODEL` (cosine distance, the size of the
+  first vectors), keyword indexes on `owner_sub` and `document_id`, an integer
+  index on `chunk_index`, and its `_collection_meta` entry with the data class
+  `PERSONAL_DATA_CLASS` (default `personal`). Without `PERSONAL_EMBEDDING_MODEL`
+  no collection is created; the reads then answer empty.
+- **Fixed identity filter.** Every point carries `owner_sub` (the subject), and
+  every query, scroll, count and delete of the personal tools filters on the
+  caller's `sub` as well. The tools take no collection name: it follows from
+  the validated token only. `owner_sub` is not returned. The same holds for
+  `search_my_collections`, which searches the caller's own personal collection
+  next to the shared ones (described with `search_my_collections` below).
+- **No grant opens it.** Every tool that names a collection refuses a personal
+  one for every caller, global manage and `RBAC_ADMIN_ROLE` included
+  (`forbidden: '<name>' is a personal collection; ...`), before Qdrant is
+  called. `grant_access` refuses one. `list_collections`, `describe_access` and
+  `check_access` leave them out. Names of this shape (`personal-` and 64
+  lowercase hex digits) are reserved; other names starting with `personal-`
+  are ordinary collections.
+- **Documents.** A text (a note, or a file converted to text by the client or
+  by this server, see *Files* below) is cut into pieces of at most `PERSONAL_CHUNK_SIZE` characters (default 2000) at
+  paragraph, line or word breaks, overlapping by about
+  `PERSONAL_CHUNK_OVERLAP` (default 200), and embedded on the server with
+  `x-papaia-data-class` set to the collection's class. Each piece is a point
+  with `owner_sub`, `document_id`, `chunk_index`, `chunk_count`, `char_start`,
+  `text`, `title`, `metadata` and `added_at`; the export puts the text back
+  together exactly. Writing the same `document_id` again replaces the
+  document, including pieces of a longer earlier version.
+
+| Tool | Effect |
+|---|---|
+| `add_personal_document(text \| file, document_id?, title?, metadata?)` | Add or replace one document from `text` or a `file`; `{document_id, chunks, data_class}` |
+| `list_personal_documents(limit?, offset?)` | `{documents: [{document_id, title, metadata, chunks, added_at}], count, next_offset, data_class}` |
+| `search_personal_documents(query, limit?)` | `{results, count}`: pieces with `score` and `payload` (`document_id`, `title`, `text`, ...) |
+| `export_personal_documents(limit?, offset?)` | Like the listing, each document with its full `text` |
+| `delete_personal_document(document_id)` | Remove every point of the document; `{deleted, points}` |
+| `export_personal_data(subject, limit?, offset?)` | Global manage: the export of another person's collection, by `sub` |
+| `erase_personal_data(subject)` | Global manage: drop the person's collection and its metadata entry; `{erased, points}` |
+
+Limits: `text` up to 1000000 characters, `document_id` up to 255, `title` up
+to 500, `metadata` an object of up to 32 fields, `limit` up to 1000 for the
+listing, 100 for the search and the exports.
+
+#### Files
+
+Instead of `text`, `add_personal_document` takes a file and converts it to
+text on the server. Exactly one of the two is given.
+
+```jsonc
+{"file": {"name": "report.pdf", "content_base64": "JVBERi0xLjcK...",
+          "media_type": "application/pdf"},
+ "document_id": "...", "title": null, "metadata": {"source": "upload"}}
+```
+
+- **Types.** `application/pdf`,
+  `application/vnd.openxmlformats-officedocument.wordprocessingml.document`
+  (DOCX), `application/vnd.oasis.opendocument.text` (ODT), `text/plain` and
+  `text/markdown`. The content must match the declared type: a PDF starts with
+  `%PDF-`, a DOCX is a ZIP container with `[Content_Types].xml` and
+  `word/document.xml`, an ODT a ZIP container whose `mimetype` part names the
+  ODT type, and a text file is UTF-8 without NUL bytes. Anything else is
+  refused before it leaves the server.
+- **Size.** At most `RBAC_EXTRACT_MAX_BYTES` bytes after decoding (default
+  10 MiB, at most 50 MiB); the extracted text is bound by the 1000000
+  characters of `text`. The server raises the request body limit of its MCP
+  transport to fit a file of that size as base64.
+- **Extraction.** PDF, DOCX and ODT go to the extraction service at
+  `RBAC_EXTRACT_URL`, an Apache Tika server: `PUT {RBAC_EXTRACT_URL}/tika` with
+  the declared `Content-Type` and `Accept: text/plain`. Text and Markdown files
+  are read as UTF-8 by the server itself. Without `RBAC_EXTRACT_URL` no file is
+  taken (`extraction_unavailable`); `text` keeps working.
+- **What is stored.** Only the text, as for `text`. The title defaults to the
+  file name (its last part, without control characters); `metadata` gains
+  `file_name`, `media_type` and `bytes`. The file is held in memory only, never
+  written to disk, and neither its name nor its content appears in a log line,
+  an error message or an audit row.
+- **Refusals** start with a stable code: `invalid_input` (not base64, no name,
+  or `text` and `file` both or neither), `unsupported_file` (type not
+  accepted, content of another type, text not UTF-8, a file the service cannot
+  parse), `file_too_large`, `no_text` (nothing extracted, for example a scanned
+  PDF without text recognition), `extraction_unavailable` and
+  `extraction_failed` (service unreachable or failing). Each refusal of a file
+  is handed to the audit seam with its code (`denied`; `error` for
+  `extraction_failed`), naming the personal collection only.
+
+**Platform contract.** In the papaia core (profile `rag`), the search server
+joins the network of the extraction service and gets
+`RBAC_EXTRACT_URL=http://<tika service>:9998`; the extraction service itself
+needs no route to anything else. The declaration of `add_personal_document` in
+the core's `qdrant.collections` entry carries the `file` property as in
+`src/mcp_app/operations.json`, so clients can tell from the catalog whether
+the server takes files.
+
+**Rights of the person.** `export_personal_data` and `erase_personal_data` are
+the only way to another person's personal collection. They exist for requests
+of access and erasure (they take the subject, not a collection name), require
+global manage, and every call writes an audit row, refusals included. Erasure
+drops the whole collection and its `_collection_meta` entry (and any grant
+written past this server that names it) and is idempotent. Outside the
+server's reach remain Qdrant snapshots and backups, logs of the embedding
+endpoint and the audit rows themselves (which name the collection, never a
+text). Points of shared collections that name a person in `acl_users` are not
+touched: they come from the source system and the ingest writes them again;
+with global manage they can be found with `scroll_collection` and a filter on
+`acl_users`.
+
+These guarantees hold for everything that goes through this server: the
+personal tools and `search_my_collections` filter on the owner, no other tool
+and no grant reaches a
+personal collection, and grants naming one that were written into the ACL
+collection directly are skipped when it loads. Whoever holds Qdrant's service
+API key reads Qdrant directly and is outside them; the `_collection_meta` entry
+shows that a collection exists (its name, model and class), never its content.
+The exports return the text as written, not fenced; the personal search is
+fenced like the other searches once fencing is in place.
+
 ## Layout
 
 The repo separates the production server (`src/`) from demo material (`demo/`).
@@ -429,6 +557,8 @@ Important variables:
 | `OIDC_ISSUER_URL` | Keycloak realm URL, e.g. `https://kc.example.com/realms/myrealm` |
 | `OIDC_AUDIENCE` | Expected `aud` claim, e.g. `mcp-server` |
 | `OIDC_JWKS_CACHE_TTL` | Cache TTL of the OIDC discovery document and JWKS (default 3600 s) |
+| `OIDC_JWKS_URL` | Internal address of the signing keys, used instead of the issuer's discovery (default: none) |
+| `OIDC_DISCOVERY_URL` | Internal address of the discovery document (default: `{OIDC_ISSUER_URL}/.well-known/openid-configuration`) |
 | `OIDC_ROLE_SOURCE` | Roles from `both` (default), `realm` or `client` |
 | `OIDC_ROLE_CLIENTS` | Comma-separated clients whose client roles count (default: all) |
 | `OIDC_GROUPS_CLAIM` | Claim listing the caller's groups (default `groups`) |
@@ -440,6 +570,12 @@ Important variables:
 | `EMBEDDING_API_URL` | OpenAI-compatible embeddings base URL (default `http://localhost:11434/v1`) |
 | `EMBEDDING_API_KEY` | Optional bearer token for the embeddings endpoint |
 | `EMBEDDING_META_COLLECTION` | Collection storing per-collection embedding metadata (default `_collection_meta`) |
+| `SEARCH_HYBRID` | Fuse dense and BM25 rankings in collections with the sparse vector `text-sparse` (default `true`) |
+| `SEARCH_TEXT_FIELD` | Payload field holding the chunk text, for keyword search and reranking (default `text`) |
+| `RERANK_MODEL` | Rerank model alias of the gateway; empty (default) turns reranking off |
+| `RERANK_API_URL` / `RERANK_API_KEY` | Base URL of the `/rerank` route and its bearer token (default: `EMBEDDING_API_URL` / `EMBEDDING_API_KEY`) |
+| `RERANK_CANDIDATES` | Candidates fetched per search for reranking, N (default 50, at most 1000); the call's `limit` is K |
+| `RERANK_TIMEOUT` | Timeout of a rerank request in seconds (default 10); on timeout the search order is kept |
 | `RBAC_ADMIN_ROLE` | OIDC role granting global manage (default `qdrant-admin`) |
 | `RBAC_ACL_COLLECTION` | Qdrant collection storing grants (default `_rbac_acl`) |
 | `RBAC_ACL_CACHE_TTL` | In-memory ACL cache TTL (default 60 s) |
@@ -449,6 +585,12 @@ Important variables:
 | `RBAC_IDENTITY_USER_CLAIM` | Claim matched against it: `preferred_username` (default), `sub`, `email` |
 | `RBAC_IDENTITY_GROUP_FIELD` | Payload field listing the groups (default `acl_groups`) |
 | `RBAC_IDENTITY_GROUP_DENYLIST` | Glob patterns of groups that never count (default: none) |
+| `PERSONAL_EMBEDDING_MODEL` | Embedding model of new personal collections (default: none, no personal collection is created) |
+| `PERSONAL_DATA_CLASS` | Data class recorded for a new personal collection (default `personal`) |
+| `PERSONAL_CHUNK_SIZE` / `PERSONAL_CHUNK_OVERLAP` | Characters per piece of a personal document and their overlap (default 2000 / 200) |
+| `RBAC_EXTRACT_URL` | Base URL of the extraction service (Apache Tika server) for files of personal documents; empty (default): no file is taken |
+| `RBAC_EXTRACT_MAX_BYTES` | Largest file of a personal document in bytes, decoded (default 10485760, at most 52428800) |
+| `RBAC_EXTRACT_TIMEOUT` | Seconds the extraction service may take for one file (default 60) |
 
 ### Run
 
@@ -513,12 +655,84 @@ counts as left out. The MCP tool annotations follow the declared effect (`read`,
 | `search_collection_by_text` | `r` on the target collection |
 | `scroll_collection` | `r` on the target collection |
 | `list_documents` | `r` on the target collection |
+| `search_my_collections` | `r` on each collection searched |
+| `search_collection_by_keyword` | `r` on the target collection |
+| `read_document` | `r` on the target collection |
 | `upsert_points` | `rw` on the target collection |
 | `delete_points` | `rw` on the target collection |
+| `upsert_documents` | `rw` on the target collection |
 
 `search_collection_by_text` accepts a natural-language query, embeds it via
 the configured OpenAI-compatible endpoint using the model recorded at
-bootstrap time, and runs the resulting vector search.
+bootstrap time, and runs the resulting vector search. The request to the
+embeddings endpoint carries the header `x-papaia-data-class` with the data class
+of the collection (`data_class` of its metadata entry, `internal` without one),
+so a gateway can route it accordingly.
+
+**Hybrid search.** A collection that holds the named sparse vector
+`text-sparse` next to its unnamed dense vector is searched with both rankings
+fused by reciprocal rank fusion (Qdrant query API: one prefetch per vector, the
+rights filter on each prefetch and on the fused query). Exact terms such as
+article numbers or names are found this way even where the dense vector misses
+them. Any other collection is searched by the dense vector alone, as before.
+`SEARCH_HYBRID=false` turns the fusion off. Contract for the ingest:
+
+| Item | Value |
+|---|---|
+| Dense vector | unnamed (default) vector, as before |
+| Sparse vector name | `text-sparse` |
+| Sparse vector config | `SparseVectorParams(modifier=Modifier.IDF)` (Qdrant computes the IDF part) |
+| Sparse vector content | `Document(text=<chunk text>, model="qdrant/bm25")` with Qdrant's default options; Qdrant 1.15.2 or later computes the BM25 weights on the server |
+| Query side | the query text as `Document(text=<query>, model="qdrant/bm25")`, so both sides tokenise alike |
+
+**Reranking (optional).** With `RERANK_MODEL` set (an alias of the gateway, for
+example LiteLLM), `search_collection_by_text` and `search_my_collections` fetch
+`RERANK_CANDIDATES` candidates (at least `limit`), send their `text` with the
+query to `{RERANK_API_URL}/rerank` (`{"model", "query", "documents", "top_n"}`,
+answer `{"results": [{"index", "relevance_score"}]}`) and return the best `limit`
+in the reranker's order, each with `rerank_score`; the answer then says
+`reranked: true`. Each request carries `x-papaia-data-class` with the data class
+of the collection; `search_my_collections` sends one request per data class, so
+a request never carries text of another class. If the reranker is unreachable,
+slow, answers an error or an unusable result, the search order is kept
+(`reranked: false`) and only the class of the error is logged. Without
+`RERANK_MODEL` nothing changes. `search_collection` (a vector, no query text) and
+the keyword search are never reranked.
+
+`search_my_collections(query, limit?, collections?)` searches every collection
+the caller may read (global manage: every collection) in one call, never the
+system collections. `collections` narrows it to a subset; a named collection
+without `r` is refused, not dropped. Each collection is searched like
+`search_collection_by_text`: with its own embedding model (the query is embedded
+once per model and data class), vector size check, hybrid fusion and document
+rights. The rankings are merged by reciprocal rank fusion, since scores of
+different models and of fused and dense searches are not comparable; each hit
+keeps its own `score` and names its `collection`. The answer lists the searched
+`collections` and the `skipped` ones with a reason (`no_embedding_model`,
+`vector_size_mismatch`, `unavailable`), so an empty result can be explained.
+A named collection that cannot be searched is refused with that reason instead.
+
+Without `collections`, the caller's own personal collection is searched as well,
+while personal collections are set up (`PERSONAL_EMBEDDING_MODEL`) and the
+collection exists. Its name follows from the validated `sub` only, so no caller
+(global manage and `RBAC_ADMIN_ROLE` included) reaches another person's; it is
+read with the service token under the fixed filter `owner_sub == sub`, and
+`owner_sub` is not returned. Its hits carry `personal: true`, and its name is
+listed in `collections`. Its query is embedded with the class of the personal
+collection (`PERSONAL_DATA_CLASS`), after the class check: when the route class
+of the request does not allow that class (`class_exceeded`), the personal
+collection is not searched and is listed in `skipped` with `personal: true`. It
+cannot be named in `collections` (refused like every personal name).
+
+`search_collection_by_keyword` finds chunks whose payload field `text`
+(`SEARCH_TEXT_FIELD`) contains the query exactly, under the same rights
+filters as a search; hits are not ranked and are paged with `next_offset`. With
+a full-text index on the field every word of the query must occur in the text,
+in any order (word tokenizer, lower case); without one Qdrant matches the query
+as an exact substring. The index is never created on behalf of a reader: a
+caller with global manage creates it with their own token on their first
+keyword search of the collection (logged as `INDEX.text`), or the ingest
+creates it.
 
 `scroll_collection` lists raw **points** (chunks) without a query. It pages
 through the collection via the `next_offset` cursor it returns (`null` on the
@@ -532,12 +746,44 @@ document spans many chunks. Faceting requires a keyword payload index on
 `source`; the bootstrap creates it, and the server also creates it on first use
 if it is missing, so no manual step is needed.
 
+`read_document` reads one document (its `source`) in order, `limit` chunks
+(default 20, at most 200) from `offset` (by `chunk_index`) per call. It answers
+with the chunks and their payload, `total_chunks` (readable chunks of the
+document) and `next_offset` (`null` after the last page). The rights of a search
+apply to every chunk; a document without a readable chunk is answered
+`not_found`, whether it does not exist or the caller may not see it. Chunks
+without `chunk_index` are not part of a paged read.
+
+**Page citations.** Where the ingest records the pages of a chunk in the payload
+fields `page_start` and `page_end` (counted from 1, both inclusive), the hits of the text searches
+and the chunks of `read_document` carry them on the top level of the hit as well,
+also when the payload is not requested.
+
 `upsert_points` and `delete_points` refuse to operate on system collections
 (`_rbac_acl`, `_collection_meta`) — use the admin tools or bootstrap instead — and,
 without global manage, on [identity collections](#identity-filter-per-person-and-group).
 
+`upsert_documents(collection, documents)` writes documents given as text, for
+writers without an embedding model of their own. Each document
+`{id, text, payload?}` becomes one point with that id (an integer from 0 or a
+UUID): the server embeds `text` with the model recorded for the collection in
+`_collection_meta` (batches of 32 inputs per request), checks the vector size
+recorded there, and stores the text in the payload field `text` next to
+`payload`. Every embedding request carries `x-papaia-data-class` with the
+collection's data class (`data_class` of its metadata entry, `internal`
+without one), so the model gateway can refuse a route that may not see it.
+The answer is `{status, operation_id, count, data_class}`. Before anything is
+embedded the server refuses: a caller without `rw`, system and personal
+collections, an identity collection without global manage, an id that is no
+point id, an empty text, `text` inside `payload`, and the rights fields of the
+identity filter (`acl_users`, `acl_groups`) from a caller without global
+manage. With global manage the rights fields must be lists of strings, and on
+an identity collection every document needs one of them (a point without is
+visible to nobody). 1 to 100 documents per call, up to 100000 characters of
+text each; the endpoint error names the status only, never a text.
+
 The declared limits: collection names and roles 1 to 255 characters, `limit` 1 to
-1000 (`list_documents`: 1 to 10000), a `vector` of 1 to 65536 numbers, a `query`
+1000 (`list_documents`: 1 to 10000, `read_document`: 1 to 200), a `vector` of 1 to 65536 numbers, a `query`
 of 1 to 8000 characters, 1 to 10000 `points` or `point_ids` per call, point ids
 as a string of at most 64 characters or an integer from 0. Numbers and booleans
 must be sent as such, not as strings.
