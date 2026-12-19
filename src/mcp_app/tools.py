@@ -4,11 +4,17 @@ Every tool is an operation of the catalog entry ``qdrant.collections``
 (:mod:`mcp_app.operations`): its input schema is the declared one and is
 checked before the tool runs. The standard operations ``describe_access`` and
 ``check_access`` answer with the caller's own rights (:mod:`mcp_app.access`).
+
+The read tools added in 0.7.0 call the hook points of the read path by the
+names release 0.6.0 gives them (``_require_read``, ``_guard_class``,
+``_audited_read``, ``_fenced``, ``_audit_hits``); see "hook points" below.
 """
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+import re
+import time
+from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Annotated, Any, cast
 
@@ -32,12 +38,14 @@ from auth.models import (
     QdrantToken,
     access_satisfies,
 )
+from auth.personal import collection_for, is_personal
 from config import Settings
 from qdrant import collections as qcoll
 from qdrant import meta as qmeta
 from qdrant.client import qdrant_client
 
-from . import access
+from . import access, audit_ref, personal, retrieval
+from . import documents as docs
 from .middleware import STATE_CLAIMS, STATE_QDRANT_TOKEN
 from .operations import OPERATIONS, declared_tool
 
@@ -47,6 +55,8 @@ logger = logging.getLogger(__name__)
 # tolerate a cold start on a self-hosted model, but bounded so a hung
 # provider can't pin a tool call indefinitely.
 _EMBEDDING_HTTP_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
+# How long it is remembered whether a collection has the sparse vector.
+_HYBRID_TTL_SECONDS = 60.0
 
 
 def register_tools(
@@ -68,6 +78,20 @@ def register_tools(
     identity = identity_filter_from_settings(settings)
     # Collections whose rights fields are known to be indexed in this process.
     identity_indexed: set[str] = set()
+    hybrid_on = settings.search_hybrid
+    text_field = settings.search_text_field
+    # collection -> (has the sparse vector, monotonic time of the check)
+    hybrid_seen: dict[str, tuple[bool, float]] = {}
+    # Collections whose full-text index is known to exist in this process.
+    text_indexed: set[str] = set()
+    reranker = retrieval.Reranker(
+        url=settings.rerank_api_url.strip() or embedding_api_url,
+        api_key=settings.rerank_api_key or embedding_api_key,
+        model=settings.rerank_model.strip(),
+        candidates=settings.rerank_candidates,
+        text_field=text_field,
+        timeout=settings.rerank_timeout,
+    )
 
     # -------------------------- data tools --------------------------
 
@@ -132,46 +156,268 @@ def register_tools(
 
         The query is embedded via the server's configured OpenAI-compatible
         embeddings endpoint using the model that was used to vectorize this
-        collection (looked up in the meta collection). Requires read access.
+        collection (looked up in the meta collection). In a collection that
+        also holds keyword (BM25) vectors both rankings are fused, so exact
+        terms such as article numbers or names are found as well. Where the
+        server reranks, hits come in the reranker's order with their
+        ``rerank_score``. Hits carry ``page_start``/``page_end`` when the ingest
+        recorded the pages. Requires read access.
         """
         if not query.strip():
             raise ToolError("query must be a non-empty string")
-        token = _require_access(collection, "r")
+        token = await _require_read(collection, "search_collection_by_text")
+        data_class = await _guard_class(collection, "search_collection_by_text")
 
-        meta = await _fetch_collection_meta(collection)
-        model_name = meta.get("embedding_model")
-        if not isinstance(model_name, str) or not model_name:
-            raise ToolError(
-                f"collection '{collection}' has no embedding_model recorded in "
-                f"'{meta_collection}' — re-run bootstrap to populate it"
+        async def run() -> tuple[dict[str, Any], int]:
+            vector = await _query_vector(collection, query, data_class)
+            effective_filter, deny_all, redact = await _read_filter(
+                token, collection, query_filter
             )
-
-        vector = await _embed_text(query, model=model_name)
-        expected_dim = meta.get("vector_dimension")
-        if isinstance(expected_dim, int) and expected_dim != len(vector):
-            raise ToolError(
-                f"embedding endpoint returned a vector of size {len(vector)} but "
-                f"collection '{collection}' was indexed with size {expected_dim}; "
-                f"check that EMBEDDING_API_URL serves model '{model_name}'"
+            if deny_all:
+                return {**_fenced([]), "count": 0}, 0
+            hits = await _text_hits(
+                token, collection, query, vector, reranker.depth(limit), effective_filter
             )
+            extra: dict[str, Any] = {}
+            if reranker.enabled:
+                reranked = await reranker.rerank(
+                    query, hits, top_k=limit, data_class=data_class
+                )
+                extra["reranked"] = reranked is not None
+                hits = reranked if reranked is not None else hits[:limit]
+            results = retrieval.shape_hits(_redacted(hits, redact), with_payload=with_payload)
+            return {**_fenced(results), "count": len(results), **extra}, len(results)
 
-        effective_filter, deny_all, redact = await _read_filter(
-            token, collection, query_filter
-        )
-        if deny_all:
-            return {"results": [], "count": 0}
+        return await _audited_read("search_collection_by_text", collection, data_class, run)
 
-        async with qdrant_client(qdrant_url, token.token) as client:
-            results = await qcoll.search(
-                client,
-                collection=collection,
-                vector=vector,
-                limit=limit,
-                query_filter=effective_filter,
-                with_payload=with_payload,
+    async def search_my_collections(
+        query: str,
+        limit: int = 10,
+        collections: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Search every collection you may read with one natural-language query.
+
+        Searches all collections you hold read access on, or only the ones
+        named in ``collections`` (a name you may not read is refused, not
+        skipped). Each collection is searched like ``search_collection_by_text``,
+        with its own embedding model and its own document rights; the hits are
+        merged by rank (or by the reranker's score where the server reranks)
+        and each names its ``collection``. ``collections`` in the
+        answer lists what was searched, ``skipped`` what was not and why (for
+        example ``no_embedding_model``), so an empty result can be explained.
+        Without ``collections`` your own personal collection is searched as
+        well (only yours, with only your documents); its hits carry
+        ``personal: true``. Requires read access on each collection searched.
+        """
+        operation = "search_my_collections"
+        if not query.strip():
+            raise ToolError("query must be a non-empty string")
+        token = _require_qdrant_token()
+        readable = await _readable_collections(token)
+        explicit = collections is not None
+        targets = list(dict.fromkeys(collections)) if collections is not None else readable
+        if explicit:
+            for name in targets:
+                if name in system_collections:
+                    raise ToolError(
+                        f"forbidden: the system collection '{name}' cannot be searched"
+                    )
+                await _require_read(name, operation)
+                if token.has_global_manage and name not in readable:
+                    raise ToolError(f"not_found: collection '{name}' does not exist")
+
+        skipped: list[dict[str, Any]] = []
+
+        def skip(name: str, exc: ToolError, default: str) -> None:
+            if explicit:
+                raise exc
+            prefix = str(exc).split(":", 1)[0]
+            reason = prefix if re.fullmatch(r"[a-z_]{1,40}", prefix) else default
+            skipped.append({"collection": name, "reason": reason})
+
+        # The caller's own personal collection, searched only when no
+        # collection is named (it cannot be named: _require_access refuses it).
+        own = None if explicit else _own_personal_collection()
+        if own is not None:
+            try:
+                exists, _ = await personal.collection_state(
+                    lambda: qdrant_client(qdrant_url, service_token_factory()),
+                    meta_collection,
+                    own[0],
+                )
+            except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+                logger.info("Could not read the personal collection: %s",
+                            exc.__class__.__name__)  # fmt: skip
+                skipped.append({"collection": own[0], "reason": "unavailable",
+                                "personal": True})  # fmt: skip
+                exists = False
+            if not exists:
+                own = None
+
+        # (collection, data class, embedding model, vector size)
+        plans: list[tuple[str, str, str, int | None]] = []
+        if own is not None:
+            name = own[0]
+            try:
+                # 0.6.0 refuses it here (class_exceeded) when the route class
+                # of the request is below the class of the personal collection,
+                # before its query is embedded with that class.
+                data_class = await _guard_class(name, operation)
+                meta = await _read_meta(name)
+                model_name = personal.embedding_model(meta, settings)
+            except ToolError as exc:
+                skip(name, exc, "unavailable")
+                skipped[-1]["personal"] = True
+                own = None
+            else:
+                dimension = (meta or {}).get("vector_dimension")
+                plans.append((
+                    name, data_class, model_name,
+                    dimension if isinstance(dimension, int) else None,
+                ))  # fmt: skip
+        for name in targets:
+            try:
+                data_class = await _guard_class(name, operation)
+                meta = await _read_meta(name)
+            except ToolError as exc:
+                skip(name, exc, "unavailable")
+                continue
+            try:
+                model_name, dimension = _embedding_of(name, meta or {})
+            except ToolError as exc:
+                skip(name, ToolError(f"no_embedding_model: {exc}"), "no_embedding_model")
+                continue
+            plans.append((name, data_class, model_name, dimension))
+
+        # One embedding per model and data class: each request names exactly
+        # the class of the collections it serves.
+        vectors: dict[tuple[str, str], list[float]] = {}
+        for _, data_class, model_name, _ in plans:
+            if (model_name, data_class) not in vectors:
+                vectors[(model_name, data_class)] = await _embed_text(
+                    query, model=model_name, data_class=data_class
+                )
+
+        rankings: list[list[dict[str, Any]]] = []
+        searched: list[tuple[str, str]] = []
+        redacting: dict[str, bool] = {}
+        for name, data_class, model_name, dimension in plans:
+            vector = vectors[(model_name, data_class)]
+            mine = own is not None and name == own[0]
+            try:
+                _check_dimension(name, model_name, dimension, vector)
+            except ToolError as exc:
+                skip(name, ToolError(f"vector_size_mismatch: {exc}"), "vector_size_mismatch")
+                if mine:
+                    skipped[-1]["personal"] = True
+                continue
+            if mine and own is not None:
+                try:
+                    async with qdrant_client(qdrant_url, service_token_factory()) as client:
+                        own_found = await personal.own_hits(
+                            client, name, own[1], vector, reranker.depth(limit)
+                        )
+                except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+                    logger.info("Search of the personal collection failed: %s",
+                                exc.__class__.__name__)  # fmt: skip
+                    skipped.append({"collection": name, "reason": "unavailable",
+                                    "personal": True})  # fmt: skip
+                    continue
+                rankings.append([
+                    {**hit, "collection": name, "personal": True, "_class": data_class}
+                    for hit in own_found
+                ])  # fmt: skip
+                redacting[name] = False
+                searched.append((name, data_class))
+                continue
+            effective_filter, deny_all, redact = await _read_filter(token, name, None)
+            hits: list[dict[str, Any]] = []
+            if not deny_all:
+                try:
+                    hits = await _text_hits(
+                        token, name, query, vector, reranker.depth(limit), effective_filter
+                    )
+                except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+                    logger.info(
+                        "Search of collection '%s' failed: %s", name, exc.__class__.__name__
+                    )
+                    skip(name, ToolError(f"unavailable: collection '{name}'"), "unavailable")
+                    continue
+            rankings.append(
+                [{**hit, "collection": name, "_class": data_class} for hit in hits]
             )
-        results = _redacted(results, redact)
-        return {"results": results, "count": len(results)}
+            redacting[name] = redact
+            searched.append((name, data_class))
+
+        extra: dict[str, Any] = {}
+        merged: list[dict[str, Any]] | None = None
+        if reranker.enabled:
+            merged = await _rerank_by_class(query, rankings, limit)
+            extra["reranked"] = merged is not None
+        if merged is None:
+            merged = retrieval.fuse_ranked([r[:limit] for r in rankings], limit)
+        merged = [
+            {key: value for key, value in hit.items() if key != "_class"} for hit in merged
+        ]
+        merged = [
+            _redacted([hit], redacting[hit["collection"]])[0] for hit in merged
+        ]
+        results = retrieval.shape_hits(merged, with_payload=True)
+        for name, data_class in searched:
+            count = sum(1 for hit in results if hit["collection"] == name)
+            await _audit_hits(operation, name, data_class, count)
+        return {
+            **_fenced(results),
+            "count": len(results),
+            "collections": [name for name, _ in searched],
+            "skipped": skipped,
+            **extra,
+        }
+
+    async def search_collection_by_keyword(
+        collection: str,
+        query: str,
+        limit: int = 10,
+        offset: str | int | None = None,
+        query_filter: dict[str, Any] | None = None,
+        with_payload: bool = True,
+    ) -> dict[str, Any]:
+        """Find the chunks whose text contains the words of ``query`` exactly.
+
+        Use it for article numbers, codes, names and other exact terms. With
+        the collection's full-text index every word of ``query`` must occur in
+        the chunk text, in any order; without that index ``query`` must occur
+        as written. Hits are not ranked; page through them with the returned
+        ``next_offset`` (``null`` on the last page). Requires read access.
+        """
+        if not query.strip():
+            raise ToolError("query must be a non-empty string")
+        token = await _require_read(collection, "search_collection_by_keyword")
+        data_class = await _guard_class(collection, "search_collection_by_keyword")
+
+        async def run() -> tuple[dict[str, Any], int]:
+            effective_filter, deny_all, redact = await _read_filter(
+                token, collection, query_filter
+            )
+            if deny_all:
+                return {**_fenced([]), "count": 0, "next_offset": None}, 0
+            if token.has_global_manage:
+                await _ensure_text_index(token, collection)
+            async with qdrant_client(qdrant_url, token.token) as client:
+                hits, next_offset = await retrieval.keyword(
+                    client,
+                    collection=collection,
+                    text=query,
+                    text_field=text_field,
+                    limit=limit,
+                    offset=offset,
+                    query_filter=effective_filter,
+                )
+            results = retrieval.shape_hits(_redacted(hits, redact), with_payload=with_payload)
+            answer = {**_fenced(results), "count": len(results), "next_offset": next_offset}
+            return answer, len(results)
+
+        return await _audited_read("search_collection_by_keyword", collection, data_class, run)
 
     async def scroll_collection(
         collection: str,
@@ -252,6 +498,58 @@ def register_tools(
         documents = [{"source": h["value"], "chunks": h["count"]} for h in hits]
         return {"documents": documents, "count": len(documents)}
 
+    async def read_document(
+        collection: str,
+        source: str,
+        offset: int = 0,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Read one document in order, a page of chunks per call.
+
+        ``source`` names the document as search hits and ``list_documents`` do.
+        Returns its chunks ``offset`` to ``offset + limit - 1`` (by
+        ``chunk_index``) with their payload, the number of readable chunks in
+        ``total_chunks`` and the offset of the next page in ``next_offset``
+        (``null`` after the last page). A chunk carries ``page_start`` and
+        ``page_end`` (pages counted from 1, inclusive) when the ingest recorded
+        them; cite them. The rights of a search apply: chunks your grant or
+        identity does not admit are left out, and a document without a
+        readable chunk is answered ``not_found``. Requires read access.
+        """
+        token = await _require_read(collection, "read_document")
+        data_class = await _guard_class(collection, "read_document")
+
+        async def run() -> tuple[dict[str, Any], int]:
+            effective_filter, deny_all, redact = await _read_filter(token, collection, None)
+            chunks: list[dict[str, Any]] = []
+            total = 0
+            next_offset: int | None = None
+            if not deny_all:
+                async with qdrant_client(qdrant_url, token.token) as client:
+                    chunks, total, next_offset = await retrieval.read_chunks(
+                        client,
+                        collection=collection,
+                        source=source,
+                        offset=offset,
+                        limit=limit,
+                        rights=effective_filter,
+                    )
+            if total == 0:
+                raise ToolError(
+                    f"not_found: no readable document of that source in collection "
+                    f"'{collection}'"
+                )
+            results = _redacted(chunks, redact)
+            answer = {
+                **_fenced(results),
+                "count": len(results),
+                "total_chunks": total,
+                "next_offset": next_offset,
+            }
+            return answer, len(results)
+
+        return await _audited_read("read_document", collection, data_class, run)
+
     async def upsert_points(
         collection: str,
         points: list[dict[str, Any]],
@@ -294,6 +592,60 @@ def register_tools(
             return await qcoll.delete(
                 client, collection=collection, point_ids=point_ids
             )
+
+    async def upsert_documents(
+        collection: str,
+        documents: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Insert or update documents given as text; the server embeds them.
+
+        Each document is ``{id, text, payload?}`` and becomes one point with
+        that id (an unsigned integer or a UUID). The text is embedded with the
+        model recorded for the collection and stored in the payload field
+        ``text``; ``payload`` is stored next to it. Requires read-write access.
+        The rights fields of the identity filter may only be set with global
+        manage, and on an identity collection only global manage writes.
+        """
+        operation = "upsert_documents"
+        if collection in system_collections:
+            raise ToolError(
+                f"the system collection '{collection}' must not be modified "
+                "through this tool"
+            )
+        token = await _require_write(collection, operation)
+        _refuse_identity_write(token, collection)
+        structs_input = _document_points(token, collection, documents)
+        meta = await _fetch_collection_meta(collection)
+        model_name = meta.get("embedding_model")
+        if not isinstance(model_name, str) or not model_name:
+            raise ToolError(
+                f"collection '{collection}' has no embedding_model recorded in "
+                f"'{meta_collection}' — re-run bootstrap to populate it"
+            )
+        data_class = docs.class_of(meta)
+        vectors = await docs.embed_texts(
+            [text for _, text, _ in structs_input],
+            url=embedding_api_url,
+            api_key=embedding_api_key,
+            model=model_name,
+            data_class=data_class,
+        )
+        expected_dim = meta.get("vector_dimension")
+        if isinstance(expected_dim, int) and any(len(v) != expected_dim for v in vectors):
+            raise ToolError(
+                f"embedding endpoint returned vectors of another size than the "
+                f"{expected_dim} of collection '{collection}'; check that "
+                f"EMBEDDING_API_URL serves model '{model_name}'"
+            )
+        structs = [
+            PointStruct(id=pid, vector=vector, payload={**payload, docs.TEXT_FIELD: text})
+            for (pid, text, payload), vector in zip(structs_input, vectors, strict=True)
+        ]
+        async with qdrant_client(qdrant_url, token.token) as client:
+            answer = await qcoll.upsert(client, collection=collection, points=structs)
+        await _audit(operation, "write", "allowed", ref=_collection_ref(collection),
+                     data_class=data_class, count=len(structs))  # fmt: skip
+        return {**answer, "count": len(structs), "data_class": data_class}
 
     # --------------------------- ACL tools --------------------------
 
@@ -384,7 +736,12 @@ def register_tools(
         other than ``'*'``. On an identity collection the stored ``doc_policy``
         carries the marker ``identity_filter`` (see ``auth/identity.py``).
         """
-        token = _require_admin()
+        token = await _require_admin_audited("grant_access", "write", role, collection)
+        if is_personal(collection):
+            raise ToolError(
+                f"invalid_input: collection: '{collection}' is a personal collection; "
+                "no grant can name it"
+            )
         if access == "m" and collection != "*":
             # A manage grant is global whatever collection it names; storing
             # it under a collection name would suggest a narrower right.
@@ -431,6 +788,7 @@ def register_tools(
             collection,
             access,
         )
+        await _audit("grant_access", "write", "allowed", ref=_grant_ref(role, collection))
         return {"granted": entry.model_dump()}
 
     async def revoke_access(role: str, collection: str) -> dict[str, Any]:
@@ -441,7 +799,7 @@ def register_tools(
         If the ACL collection itself doesn't exist, returns
         ``{"removed": false}``.
         """
-        token = _require_admin()
+        token = await _require_admin_audited("revoke_access", "delete", role, collection)
         if not role.strip() or not collection.strip():
             raise ToolError("role and collection must be non-empty strings")
         point_id = acl_point_id(role, collection)
@@ -464,6 +822,7 @@ def register_tools(
             role,
             collection,
         )
+        await _audit("revoke_access", "delete", "allowed", ref=_grant_ref(role, collection))
         return {"removed": True}
 
     async def refresh_acl() -> dict[str, Any]:
@@ -502,7 +861,299 @@ def register_tools(
             token, resources, right, _existing_collections, partial(_identity_applies, token)
         )
 
+    # ---------------- hook points of the read path (seams) ----------------
+    # Release 0.6.0 refuses a collection above the route class of the request,
+    # fences retrieved text and writes a papaia.audit/1 row per read and per
+    # change, through helpers of exactly these names and signatures. Until
+    # 0.6.0 is merged forward they pass through. The forward merge keeps the
+    # 0.6.0 definitions and drops these, except _collection_ref and
+    # _grant_ref: their ids are encoded (audit_ref), so a group path with a
+    # space or a non-ASCII character keeps its object (#121); 0.6.0's
+    # object_ref versions drop it. _audit_hits becomes one
+    # _audit(..., "read", "allowed", ...) row.
+
+    async def _audit(
+        operation: str,
+        effect: str,
+        result: str,
+        *,
+        ref: dict[str, str] | None = None,
+        data_class: str | None = None,
+        count: int | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        """One papaia.audit/1 row (0.6.0); never a query, text or payload."""
+
+    def _collection_ref(collection: str) -> dict[str, str] | None:
+        """The audit object of a collection, its name encoded reversibly."""
+        return audit_ref.collection_ref(collection)
+
+    def _grant_ref(role: str, collection: str) -> dict[str, str] | None:
+        """The audit object of a grant: ``<holder>/<collection>``, encoded reversibly."""
+        return audit_ref.grant_ref(role, collection)
+
+    async def _require_admin_audited(
+        operation: str, effect: str, role: str | None, collection: str
+    ) -> QdrantToken:
+        """``_require_admin`` that leaves a row when it refuses.
+
+        ``role`` names the grant asked for; without it the object is the collection.
+        """
+        try:
+            return _require_admin()
+        except ToolError:
+            ref = (
+                _grant_ref(role, collection)
+                if role is not None
+                else _collection_ref(collection)
+            )
+            await _audit(operation, effect, "denied", ref=ref, error_code="forbidden")
+            raise
+
+    async def _require_read(collection: str, operation: str) -> QdrantToken:
+        """``r`` on ``collection``; 0.6.0 also records a refusal."""
+        return _require_access(collection, "r")
+
+    async def _read_meta(collection: str) -> dict[str, Any] | None:
+        """The meta entry of ``collection`` via a service token; ``None`` when absent."""
+        try:
+            async with qdrant_client(qdrant_url, service_token_factory()) as client:
+                return await qmeta.read_meta(
+                    client, meta_collection=meta_collection, collection_name=collection
+                )
+        except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+            logger.warning(
+                "Could not read the metadata of collection '%s': %s",
+                collection,
+                exc.__class__.__name__,
+            )
+            raise ToolError(
+                f"the data class of collection '{collection}' cannot be read; try again"
+            ) from None
+
+    async def _guard_class(collection: str, operation: str) -> str:
+        """The data class of ``collection``; 0.6.0 refuses it above the route class."""
+        return docs.class_of(await _read_meta(collection))
+
+    async def _audited_read(
+        operation: str,
+        collection: str,
+        data_class: str,
+        run: Callable[[], Awaitable[tuple[dict[str, Any], int]]],
+    ) -> dict[str, Any]:
+        """Run a read; 0.6.0 writes its row (hit count, class) here."""
+        answer, _count = await run()
+        return answer
+
+    async def _audit_hits(
+        operation: str, collection: str, data_class: str, count: int
+    ) -> None:
+        """One row per collection a multi-collection read searched (0.6.0: ``_audit``)."""
+
+    def _fenced(results: list[dict[str, Any]]) -> dict[str, Any]:
+        """``{results}``; 0.6.0 fences every hit and names the marker in ``fence``."""
+        return {"results": results}
+
     # --------------------- helpers (scoped to closure) --------------------
+
+    async def _require_write(collection: str, operation: str) -> QdrantToken:
+        """``rw`` on ``collection``; a refusal leaves an audit row."""
+        try:
+            return _require_access(collection, "rw")
+        except ToolError:
+            await _audit(operation, "write", "denied", ref=_collection_ref(collection),
+                         error_code="forbidden")  # fmt: skip
+            raise
+
+    def _document_points(
+        token: QdrantToken, collection: str, documents: list[dict[str, Any]]
+    ) -> list[tuple[str | int, str, dict[str, Any]]]:
+        """``(point id, text, payload)`` per document, checked before anything is embedded."""
+        points: list[tuple[str | int, str, dict[str, Any]]] = []
+        for index, document in enumerate(documents):
+            where = f"invalid_input: documents.{index}"
+            try:
+                pid = docs.point_id(document["id"])
+            except (KeyError, TypeError, ValueError):
+                raise ToolError(f"{where}.id: an unsigned integer or a UUID") from None
+            text = document.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise ToolError(f"{where}.text: must be a non-empty string")
+            payload = dict(document.get("payload") or {})
+            if docs.TEXT_FIELD in payload:
+                raise ToolError(
+                    f"{where}.payload: '{docs.TEXT_FIELD}' is set by the server from text"
+                )
+            rights = sorted(identity.fields & set(payload))
+            if rights and not token.has_global_manage:
+                raise ToolError(
+                    f"{where}.payload: {', '.join(rights)} holds the rights of a point "
+                    "and is set with global manage only"
+                )
+            for field in rights:
+                value = payload[field]
+                if not isinstance(value, list) or not all(
+                    isinstance(v, str) and v for v in value
+                ):
+                    raise ToolError(f"{where}.payload.{field}: a list of non-empty strings")
+            if identity.configured_for(collection) and not any(
+                payload.get(field) for field in identity.fields
+            ):
+                # A point without rights fields is visible to nobody there.
+                raise ToolError(
+                    f"{where}.payload: a document of an identity collection needs "
+                    f"{' or '.join(sorted(identity.fields))}"
+                )
+            points.append((pid, text, payload))
+        return points
+    async def _rerank_by_class(
+        query: str, rankings: list[list[dict[str, Any]]], limit: int
+    ) -> list[dict[str, Any]] | None:
+        """Rerank the candidates of several collections; ``None`` on any failure.
+
+        The N best candidates of all collections (by rank fusion) are
+        reranked, not N per collection. One request per data class, so no
+        request carries text of a class above the one it names; the scores of
+        one reranker are comparable across requests.
+        """
+        by_class: dict[str, list[dict[str, Any]]] = {}
+        for hit in retrieval.fuse_ranked(rankings, reranker.candidates):
+            by_class.setdefault(hit["_class"], []).append(hit)
+        reranked: list[dict[str, Any]] = []
+        for data_class, hits in by_class.items():
+            best = await reranker.rerank(query, hits, top_k=limit, data_class=data_class)
+            if best is None:
+                return None
+            reranked.extend(best)
+        reranked.sort(key=lambda hit: -float(hit["rerank_score"]))
+        return reranked[:limit]
+
+    def _own_personal_collection() -> tuple[str, str] | None:
+        """``(collection, sub)`` of the caller's own personal collection.
+
+        Only while personal collections are set up (``PERSONAL_EMBEDDING_MODEL``)
+        and only for a token with a subject. The name follows from the
+        validated ``sub`` alone, never from an argument, so no caller (global
+        manage and the admin role included) reaches another person's.
+        """
+        if not settings.personal_embedding_model:
+            return None
+        sub = _require_claims().sub
+        if not sub.strip():
+            return None
+        return collection_for(sub), sub
+
+    async def _readable_collections(token: QdrantToken) -> list[str]:
+        """The collections the caller may read, without the server's own."""
+        if token.has_global_manage:
+            return sorted(await _existing_collections())
+        return sorted(
+            {
+                rule.collection
+                for rule in token.access_rules
+                if access_satisfies(rule.access, "r") and rule.collection != "*"
+            }
+            - system_collections
+        )
+
+    def _embedding_of(collection: str, meta: dict[str, Any]) -> tuple[str, int | None]:
+        """The embedding model and vector size recorded for ``collection``."""
+        model_name = meta.get("embedding_model")
+        if not isinstance(model_name, str) or not model_name:
+            raise ToolError(
+                f"collection '{collection}' has no embedding_model recorded in "
+                f"'{meta_collection}' — re-run bootstrap to populate it"
+            )
+        dimension = meta.get("vector_dimension")
+        return model_name, dimension if isinstance(dimension, int) else None
+
+    def _check_dimension(
+        collection: str, model_name: str, expected: int | None, vector: list[float]
+    ) -> None:
+        if expected is not None and expected != len(vector):
+            raise ToolError(
+                f"embedding endpoint returned a vector of size {len(vector)} but "
+                f"collection '{collection}' was indexed with size {expected}; "
+                f"check that EMBEDDING_API_URL serves model '{model_name}'"
+            )
+
+    async def _query_vector(collection: str, query: str, data_class: str) -> list[float]:
+        """``query`` embedded with the model ``collection`` was indexed with."""
+        meta = await _fetch_collection_meta(collection)
+        model_name, dimension = _embedding_of(collection, meta)
+        vector = await _embed_text(query, model=model_name, data_class=data_class)
+        _check_dimension(collection, model_name, dimension, vector)
+        return vector
+
+    async def _is_hybrid(collection: str) -> bool:
+        """Whether ``collection`` holds the sparse vector, remembered for a minute."""
+        if not hybrid_on:
+            return False
+        seen = hybrid_seen.get(collection)
+        now = time.monotonic()
+        if seen is not None and now - seen[1] < _HYBRID_TTL_SECONDS:
+            return seen[0]
+        try:
+            async with qdrant_client(qdrant_url, service_token_factory()) as client:
+                hybrid = await retrieval.has_sparse_vector(client, collection)
+        except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+            # The dense search alone is still correct; the next call checks again.
+            logger.info(
+                "Could not read the vectors of collection '%s': %s",
+                collection,
+                exc.__class__.__name__,
+            )
+            return False
+        hybrid_seen[collection] = (hybrid, now)
+        return hybrid
+
+    async def _text_hits(
+        token: QdrantToken,
+        collection: str,
+        query: str,
+        vector: list[float],
+        limit: int,
+        effective_filter: dict[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        """Dense or hybrid hits of ``collection``, with payload."""
+        hybrid = await _is_hybrid(collection)
+        async with qdrant_client(qdrant_url, token.token) as client:
+            return await retrieval.query_text(
+                client,
+                collection=collection,
+                vector=vector,
+                text=query,
+                hybrid=hybrid,
+                limit=limit,
+                query_filter=effective_filter,
+            )
+
+    async def _ensure_text_index(token: QdrantToken, collection: str) -> None:
+        """Create the full-text index on the text field; global manage only.
+
+        Only a caller with global manage gets here, and the index is made with
+        that caller's own token: a read by anyone else never changes the
+        collection's indexes.
+        """
+        if collection in text_indexed:
+            return
+        try:
+            async with qdrant_client(qdrant_url, token.token) as client:
+                created = await retrieval.ensure_text_index(client, collection, text_field)
+        except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+            # The match works without the index, as a substring match.
+            logger.warning(
+                "Could not create the full-text index of collection '%s': %s",
+                collection,
+                exc.__class__.__name__,
+            )
+            return
+        if created:
+            claims = _require_claims()
+            logger.warning(
+                "INDEX.text sub=%s collection=%s field=%s", claims.sub, collection, text_field
+            )
+        text_indexed.add(collection)
 
     def _identity_applies(token: QdrantToken, collection: str) -> bool:
         """True when reads of ``collection`` by this caller are identity-filtered."""
@@ -627,9 +1278,9 @@ def register_tools(
             )
         return meta
 
-    async def _embed_text(query: str, *, model: str) -> list[float]:
+    async def _embed_text(query: str, *, model: str, data_class: str) -> list[float]:
         """POST to the OpenAI-compatible embeddings endpoint."""
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", retrieval.CLASS_HEADER: data_class}
         if embedding_api_key:
             headers["Authorization"] = f"Bearer {embedding_api_key}"
         payload = {"model": model, "input": query}
@@ -660,6 +1311,22 @@ def register_tools(
             raise ToolError("embedding endpoint returned an empty vector")
         return [float(x) for x in embedding]
 
+    personal_tools = personal.build_tools(
+        personal.Hooks(
+            settings=settings,
+            service_client=lambda: qdrant_client(qdrant_url, service_token_factory()),
+            claims=_require_claims,
+            require_admin=_require_admin,
+            audit=_audit,
+            collection_ref=_collection_ref,
+            guard_class=_guard_class,
+            audited_read=_audited_read,
+            fenced=_fenced,
+            acl_collection=acl_collection,
+            invalidate_acl=resolver.invalidate,
+        )
+    )
+
     # ------------------------- registration -------------------------
 
     tools: list[Callable[..., Any]] = [
@@ -669,8 +1336,13 @@ def register_tools(
         search_collection_by_text,
         scroll_collection,
         list_documents,
+        search_my_collections,
+        search_collection_by_keyword,
+        read_document,
         upsert_points,
         delete_points,
+        upsert_documents,
+        *personal_tools,
         list_acl,
         grant_access,
         revoke_access,
@@ -708,6 +1380,15 @@ def _require_claims() -> OIDCClaims:
 
 def _require_access(collection: str, required: QdrantAccessLevel) -> QdrantToken:
     token = _require_qdrant_token()
+    if is_personal(collection):
+        # Before the global manage shortcut: no grant and no admin role opens
+        # a personal collection (auth/personal.py).
+        claims = _require_claims()
+        logger.warning("ACL.deny_personal sub=%s required=%s", claims.sub, required)
+        raise ToolError(
+            f"forbidden: '{collection}' is a personal collection; only its owner "
+            "reaches it, through the personal tools"
+        )
     if token.has_global_manage:
         return token
     rule = _find_rule(token.access_rules, collection)

@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     oidc_issuer_url: str = Field(min_length=1)
     oidc_audience: str = Field(min_length=1)
     oidc_jwks_cache_ttl: int = Field(default=3600, ge=0)
+    # Internal addresses for the signing keys, used instead of the public
+    # issuer URL when the server has no route to it. `iss` is still checked
+    # against OIDC_ISSUER_URL. OIDC_JWKS_URL wins over OIDC_DISCOVERY_URL.
+    oidc_jwks_url: str = ""
+    oidc_discovery_url: str = ""
     # Where roles are read from in the token: realm roles (`realm_access`),
     # client roles (`resource_access`) or both. `both` keeps the behaviour of
     # earlier releases; `realm` stops a client role of another application
@@ -57,6 +62,20 @@ class Settings(BaseSettings):
     embedding_api_url: str = "http://localhost:11434/v1"
     embedding_api_key: str = ""
     embedding_meta_collection: str = "_collection_meta"
+
+    # Search (mcp_app/retrieval.py). Collections with the sparse vector
+    # `text-sparse` are searched hybrid (dense and BM25 fused) unless this is
+    # off. The text field is what the keyword search matches.
+    search_hybrid: bool = True
+    search_text_field: str = Field(default="text", pattern=IDENTITY_FIELD_PATTERN)
+    # Optional reranking of the text searches through a `/rerank` route (the
+    # gateway's). Off while RERANK_MODEL is empty. URL and key default to the
+    # embedding endpoint's. N candidates are fetched, the best `limit` returned.
+    rerank_model: str = ""
+    rerank_api_url: str = ""
+    rerank_api_key: str = ""
+    rerank_candidates: int = Field(default=50, ge=1, le=1000)
+    rerank_timeout: float = Field(default=10.0, gt=0)
 
     # RBAC
     # Break-glass admin role that bypasses the ACL lookup. Members of this OIDC
@@ -95,6 +114,17 @@ class Settings(BaseSettings):
     # Comma-separated glob patterns of groups that never count, for example
     # technical groups of service accounts.
     rbac_identity_group_denylist: str = ""
+
+    # Personal collections (auth/personal.py). The embedding model a person's
+    # collection is created with; empty: no personal collection is created
+    # (the other personal tools still answer). An existing collection keeps
+    # the model recorded in its metadata entry.
+    personal_embedding_model: str = ""
+    # Data class recorded for a new personal collection.
+    personal_data_class: str = Field(default="personal", pattern=r"^[a-z][a-z_]{0,63}$")
+    # Characters per piece of a personal document, and the overlap of pieces.
+    personal_chunk_size: int = Field(default=2000, ge=200, le=20000)
+    personal_chunk_overlap: int = Field(default=200, ge=0, le=10000)
 
 
 def split_list(value: str) -> list[str]:

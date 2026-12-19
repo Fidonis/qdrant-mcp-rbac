@@ -29,6 +29,8 @@ def _build_components(
         issuer_url=settings.oidc_issuer_url,
         audience=settings.oidc_audience,
         jwks_cache_ttl=settings.oidc_jwks_cache_ttl,
+        jwks_url=settings.oidc_jwks_url.strip() or None,
+        discovery_url=settings.oidc_discovery_url.strip() or None,
         claim_mapping=ClaimMapping(
             role_source=settings.oidc_role_source,
             role_clients=frozenset(split_list(settings.oidc_role_clients)),
