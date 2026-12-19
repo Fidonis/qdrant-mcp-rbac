@@ -15,6 +15,7 @@ from test_data_class import Embeddings
 
 from auth.models import CollectionAccess, OIDCClaims
 from mcp_app.audit import AuditLog, build_row
+from mcp_app.audit_ref import decode, decode_grant
 from mcp_app.server import create_app
 
 QUERY = "zebra-query-4711"
@@ -140,6 +141,42 @@ async def test_grant_changes_leave_rows(mcp_client: Any, tmp_path: Path) -> None
         ("grant_access", "write", "allowed", {"type": "acl_grant", "id": "boss/0+.+2A"}),
     ]
     assert rows[2]["data_class"] == "employee"
+
+
+async def test_rows_keep_group_paths_and_collection_names_outside_the_id_rule(
+    mcp_client: Any, tmp_path: Path
+) -> None:
+    # Fidonis/qdrant-mcp-rbac#121: the object is encoded reversibly instead of
+    # being left out when a holder or collection holds a space or an umlaut.
+    outbox = tmp_path / "outbox.sqlite3"
+    holder, odd = "group:/Vertrieb Süd", "Angebote 2026"
+    async with mcp_client([ADMIN_ROLE], collections=["c", odd],
+                          settings={"audit_outbox_path": str(outbox)}) as (mcp, qdrant):
+        qdrant.meta[odd] = {"embedding_model": "test-embed", "data_class": "confidential"}
+        structured(await mcp.call("grant_access", {"role": holder, "collection": "c",
+                                                   "access": "r"}))
+        structured(await mcp.call("revoke_access", {"role": holder, "collection": "c"}))
+        refused = await mcp.call("scroll_collection", {"collection": odd})
+        structured(await mcp.call("set_collection_class", {"collection": odd,
+                                                           "data_class": "confidential"}))
+        mcp.extra_headers = {"X-Papaia-Route-Class": "confidential"}
+        structured(await mcp.call("scroll_collection", {"collection": odd}))
+    assert error_text(refused).startswith("class_exceeded")
+    rows = _rows(outbox)
+    assert [(r["operation"], r["result"]) for r in rows] == [
+        ("grant_access", "allowed"),
+        ("revoke_access", "allowed"),
+        ("scroll_collection", "denied"),
+        ("set_collection_class", "allowed"),
+        ("scroll_collection", "allowed"),
+    ]
+    for row in rows:
+        validate_event(row)
+    assert {r["object_ref"]["id"] for r in rows[:2]} == {"group:+2FVertrieb+20S+C3+BCd/c"}
+    assert decode_grant(rows[0]["object_ref"]["id"]) == (holder, "c")
+    for row in rows[2:]:
+        assert row["object_ref"]["type"] == "collection"
+        assert decode(row["object_ref"]["id"]) == odd
 
 
 async def test_refused_admin_call_leaves_a_denied_row(mcp_client: Any, tmp_path: Path) -> None:

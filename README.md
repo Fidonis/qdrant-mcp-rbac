@@ -525,15 +525,23 @@ With `AUDIT_OUTBOX_PATH` set, the server writes one `papaia.audit/1` row (format
 of the papaia kit) per
 
 - read of stored content (`search_collection`, `search_collection_by_text`,
-  `scroll_collection`, `list_documents`), with the number of hits in
-  `detail.count`, and per such read refused for its data class (`denied`,
-  `error_code: class_exceeded`);
+  `scroll_collection`, `list_documents`, `search_collection_by_keyword`,
+  `read_document`, the personal reads, and one row per collection searched by
+  `search_my_collections`), with the number of hits in `detail.count`, and per
+  such read refused for its grant or its data class (`denied`,
+  `error_code: forbidden` / `class_exceeded`);
 - `grant_access`, `revoke_access` and `set_collection_class`, including their
   refusals without global manage.
 
 A row names the person or service account (`sub`, `azp`), the operation, the
-collection (`object_ref`), the result and the data class, and carries the
-caller's `X-Papaia-Correlation-Id` when it sends a valid one. It never carries a
+collection or grant (`object_ref`), the result and the data class, and carries the
+caller's `X-Papaia-Correlation-Id` when it sends a valid one. Object ids are encoded
+reversibly into the id alphabet of `papaia.audit/1`: letters, digits and
+`. _ : @ -` stay, every other byte (`/` and `+` included) becomes `+HH`, and a
+part that would not start with a letter or digit gets the prefix `0+.`. A grant
+is `<holder>/<collection>` (`group:/Vertrieb Süd` on `reports` is
+`group:+2FVertrieb+20S+C3+BCd/reports`, a global grant of `boss` is
+`boss/0+.+2A`); plain role and collection names keep their ids. A row never carries a
 query, a filter, a vector, a payload or a token. Rows go into a SQLite outbox
 written with the kit's `FileAuditWriter`; when `AUDIT_TLS_DIR` holds the source
 certificate, a background thread delivers them to `papaia-audit` over mutual TLS

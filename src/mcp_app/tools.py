@@ -57,7 +57,7 @@ from qdrant.client import qdrant_client
 
 from . import access, audit_ref, personal, retrieval
 from . import documents as docs
-from .audit import AuditLog, Effect, Result, build_row, correlation_id, object_ref
+from .audit import AuditLog, Effect, Result, build_row, correlation_id
 from .fence import DESCRIPTION_NOTE, Fence
 from .middleware import STATE_CLAIMS, STATE_QDRANT_TOKEN
 from .operations import OPERATIONS, declared_tool
@@ -415,7 +415,7 @@ def register_tools(
                 operation,
                 "read",
                 "allowed",
-                ref=object_ref("collection", name),
+                ref=_collection_ref(name),
                 data_class=data_class,
                 count=count,
             )
@@ -1257,7 +1257,7 @@ def register_tools(
         try:
             return _require_access(collection, "r")
         except ToolError:
-            await _audit(operation, "read", "denied", ref=object_ref("collection", collection),
+            await _audit(operation, "read", "denied", ref=_collection_ref(collection),
                          error_code="forbidden")  # fmt: skip
             raise
 
@@ -1349,7 +1349,7 @@ def register_tools(
                 operation,
                 "read",
                 "denied",
-                ref=object_ref("collection", collection),
+                ref=_collection_ref(collection),
                 data_class=data_class,
                 error_code=CLASS_EXCEEDED,
             )
@@ -1366,7 +1366,7 @@ def register_tools(
         run: Callable[[], Awaitable[tuple[dict[str, Any], int]]],
     ) -> dict[str, Any]:
         """Run a read and leave its row: the hit count, never a query or content."""
-        ref = object_ref("collection", collection)
+        ref = _collection_ref(collection)
         try:
             answer, count = await run()
         except Exception as exc:
