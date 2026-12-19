@@ -156,6 +156,7 @@ async def test_without_grants_nothing_is_searched(mcp_client: Any, endpoints: En
         _world(qdrant)
         endpoints.install()
         answer = structured(await mcp.call("search_my_collections", {"query": "q"}))
+    answer.pop("fence")
     assert answer == {"results": [], "count": 0, "collections": [], "skipped": []}
     assert endpoints.requests == []
 

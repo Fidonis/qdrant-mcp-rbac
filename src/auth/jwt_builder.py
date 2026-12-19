@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 import jwt
 
 from .acl import AclResolver
 from .doc_filter import merge_doc_policies
+from .holders import caller_holders
 from .models import (
     CollectionAccess,
     DocPolicy,
@@ -38,13 +40,22 @@ def mint_service_token(secret: str, ttl_seconds: int) -> str:
     return jwt.encode(payload, secret, algorithm=_QDRANT_JWT_ALG)
 
 
+def _distinct_groups(claims: OIDCClaims) -> list[str]:
+    return list(dict.fromkeys(claims.groups))
+
+
 class QdrantJWTBuilder:
-    """Maps OIDC roles onto Qdrant access rules and signs the resulting JWT.
+    """Maps OIDC roles, groups and the subject onto Qdrant access rules and
+    signs the resulting JWT.
 
     Two routes to global-manage:
       1. The OIDC claims contain the configured ``admin_role`` (env-defined
-         break-glass admin), or
-      2. an ACL grant in the dedicated ACL collection has ``access == 'm'``.
+         break-glass admin; a role only, never a group or a person), or
+      2. an ACL grant held by the caller has ``access == 'm'``.
+
+    ``groups_of`` gives the caller's groups as grants for ``group:<path>``
+    see them; the server passes :meth:`IdentityFilter.groups_of`, so the
+    denylist of the identity filter applies to group grants as well.
     """
 
     def __init__(
@@ -53,11 +64,13 @@ class QdrantJWTBuilder:
         admin_role: str,
         ttl_seconds: int,
         resolver: AclResolver,
+        groups_of: Callable[[OIDCClaims], list[str]] | None = None,
     ) -> None:
         self._secret = secret
         self._admin_role = admin_role
         self._ttl = ttl_seconds
         self._resolver = resolver
+        self._groups_of = groups_of or _distinct_groups
 
     async def build(self, claims: OIDCClaims) -> QdrantToken:
         if self._admin_role and self._admin_role in claims.all_roles:
@@ -104,7 +117,10 @@ class QdrantJWTBuilder:
         claims: OIDCClaims,
         mapping: dict[str, list[CollectionAccess]],
     ) -> tuple[list[CollectionAccess], bool]:
-        """Reduce the user's roles to one effective access entry per collection.
+        """Reduce the caller's grants to one effective access entry per collection.
+
+        The caller holds the grants of its roles, of ``group:<g>`` for each of
+        its groups and of ``user:<sub>`` (:func:`auth.holders.caller_holders`).
 
         If any matching grant has ``access == 'm'`` we short-circuit to a global
         manage token.
@@ -115,8 +131,9 @@ class QdrantJWTBuilder:
         (see :func:`auth.doc_filter.merge_doc_policies`).
         """
         per_collection: dict[str, list[CollectionAccess]] = {}
-        for role in claims.all_roles:
-            for grant in mapping.get(role, []):
+        holders = caller_holders(claims.all_roles, self._groups_of(claims), claims.sub)
+        for holder in holders:
+            for grant in mapping.get(holder, []):
                 if grant.access == "m":
                     return [], True
                 per_collection.setdefault(grant.collection, []).append(grant)

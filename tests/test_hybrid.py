@@ -95,7 +95,9 @@ async def test_hybrid_can_be_turned_off(mcp_client: Any, endpoints: Endpoints) -
 async def test_the_embedding_request_names_the_data_class(
     mcp_client: Any, endpoints: Endpoints
 ) -> None:
-    async with mcp_client([ADMIN_ROLE], collections=["c"]) as (mcp, qdrant):
+    # The route class admits the confidential collection of the second call.
+    route = {"rbac_default_route_class": "confidential"}
+    async with mcp_client([ADMIN_ROLE], collections=["c"], settings=route) as (mcp, qdrant):
         endpoints.install()
         structured(await mcp.call("search_collection_by_text", {"collection": "c", "query": "q"}))
         original = qdrant.retrieve

@@ -1,9 +1,10 @@
-"""ACL resolver: loads role grants from a dedicated Qdrant collection.
+"""ACL resolver: loads grants from a dedicated Qdrant collection.
 
 Each grant is stored as one point in the ACL collection (default ``_rbac_acl``)
-with payload ``{role, collection, access}``. The resolver caches the resulting
-mapping with a TTL and exposes ``invalidate()`` so admin mutations can force a
-reload on the next request.
+with payload ``{role, collection, access}``; ``role`` names the holder, a role,
+``group:<path>`` or ``user:<sub>`` (see :mod:`auth.holders`). The resolver
+caches the resulting ``holder -> grants`` mapping with a TTL and exposes
+``invalidate()`` so admin mutations can force a reload on the next request.
 
 The resolver itself reads via a self-minted ``service token`` (HS256-signed
 with ``access: "m"``). It never touches user-derived JWTs.
@@ -33,7 +34,7 @@ from .models import AclEntry, CollectionAccess
 
 logger = logging.getLogger(__name__)
 
-# Stable namespace so point IDs are deterministic per (role, collection).
+# Stable namespace so point IDs are deterministic per (holder, collection).
 _ACL_NAMESPACE = uuid.UUID("8c9f3b0e-4a5d-4d0a-9f1e-7d6c5b2a1f00")
 # Single dummy vector — ACL points are never queried by similarity.
 _ACL_VECTOR: list[float] = [0.0]
@@ -49,7 +50,7 @@ _LOAD_BACKOFF_BASE = 0.5
 
 
 def acl_point_id(role: str, collection: str) -> str:
-    """Deterministic UUID5 derived from (role, collection)."""
+    """Deterministic UUID5 derived from (holder, collection)."""
     return str(uuid.uuid5(_ACL_NAMESPACE, f"{role}|{collection}"))
 
 
@@ -85,7 +86,7 @@ class AclResolver:
         return self._acl_collection
 
     async def get_mapping(self) -> dict[str, list[CollectionAccess]]:
-        """Return ``role -> list[CollectionAccess]``, refreshing on TTL miss."""
+        """Return ``holder -> list[CollectionAccess]``, refreshing on TTL miss."""
         if self._is_fresh():
             assert self._mapping is not None
             return self._mapping

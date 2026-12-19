@@ -131,7 +131,9 @@ async def test_my_collections_rerank_once_per_data_class(
     mcp_client: Any, endpoints: Endpoints
 ) -> None:
     grants = {"team": [CollectionAccess(collection=n, access="r") for n in ("a", "b", "s")]}
-    async with mcp_client(["team"], grants, ["a", "b", "s"], settings=ON) as (mcp, qdrant):
+    # The route class admits the confidential collection.
+    settings = {**ON, "rbac_default_route_class": "confidential"}
+    async with mcp_client(["team"], grants, ["a", "b", "s"], settings=settings) as (mcp, qdrant):
         _candidates(qdrant, classes={"s": "confidential"})
         endpoints.install()
         endpoints.scores = {"s1": 0.95, "b0": 0.9, "a1": 0.5}

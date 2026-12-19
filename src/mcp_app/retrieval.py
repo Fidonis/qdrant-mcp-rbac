@@ -51,12 +51,15 @@ from qdrant_client.models import (
     VectorParams,
 )
 
+from auth.data_class import EMBEDDING_CLASS_HEADER
+
 logger = logging.getLogger(__name__)
 
 SPARSE_VECTOR = "text-sparse"
 SPARSE_MODEL = "qdrant/bm25"
-# Header naming the data class of the collection a request carries content of.
-CLASS_HEADER = "x-papaia-data-class"
+# Header naming the data class of the collection a request carries content of
+# (the one constant of auth.data_class, shared with the embedding requests).
+CLASS_HEADER = EMBEDDING_CLASS_HEADER
 SOURCE_FIELD = "source"
 CHUNK_INDEX_FIELD = "chunk_index"
 PAGE_FIELDS = ("page_start", "page_end")
