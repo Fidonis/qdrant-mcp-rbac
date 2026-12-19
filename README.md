@@ -350,8 +350,8 @@ collection named after the token subject: `personal-<SHA-256 of sub, hex>`.
   `check_access` leave them out. Names of this shape (`personal-` and 64
   lowercase hex digits) are reserved; other names starting with `personal-`
   are ordinary collections.
-- **Documents.** A text (a note, or a file converted to text by the client) is
-  cut into pieces of at most `PERSONAL_CHUNK_SIZE` characters (default 2000) at
+- **Documents.** A text (a note, or a file converted to text by the client or
+  by this server, see *Files* below) is cut into pieces of at most `PERSONAL_CHUNK_SIZE` characters (default 2000) at
   paragraph, line or word breaks, overlapping by about
   `PERSONAL_CHUNK_OVERLAP` (default 200), and embedded on the server with
   `x-papaia-data-class` set to the collection's class. Each piece is a point
@@ -362,7 +362,7 @@ collection named after the token subject: `personal-<SHA-256 of sub, hex>`.
 
 | Tool | Effect |
 |---|---|
-| `add_personal_document(text, document_id?, title?, metadata?)` | Add or replace one document; `{document_id, chunks, data_class}` |
+| `add_personal_document(text \| file, document_id?, title?, metadata?)` | Add or replace one document from `text` or a `file`; `{document_id, chunks, data_class}` |
 | `list_personal_documents(limit?, offset?)` | `{documents: [{document_id, title, metadata, chunks, added_at}], count, next_offset, data_class}` |
 | `search_personal_documents(query, limit?)` | `{results, count}`: pieces with `score` and `payload` (`document_id`, `title`, `text`, ...) |
 | `export_personal_documents(limit?, offset?)` | Like the listing, each document with its full `text` |
@@ -373,6 +373,56 @@ collection named after the token subject: `personal-<SHA-256 of sub, hex>`.
 Limits: `text` up to 1000000 characters, `document_id` up to 255, `title` up
 to 500, `metadata` an object of up to 32 fields, `limit` up to 1000 for the
 listing, 100 for the search and the exports.
+
+#### Files
+
+Instead of `text`, `add_personal_document` takes a file and converts it to
+text on the server. Exactly one of the two is given.
+
+```jsonc
+{"file": {"name": "report.pdf", "content_base64": "JVBERi0xLjcK...",
+          "media_type": "application/pdf"},
+ "document_id": "...", "title": null, "metadata": {"source": "upload"}}
+```
+
+- **Types.** `application/pdf`,
+  `application/vnd.openxmlformats-officedocument.wordprocessingml.document`
+  (DOCX), `application/vnd.oasis.opendocument.text` (ODT), `text/plain` and
+  `text/markdown`. The content must match the declared type: a PDF starts with
+  `%PDF-`, a DOCX is a ZIP container with `[Content_Types].xml` and
+  `word/document.xml`, an ODT a ZIP container whose `mimetype` part names the
+  ODT type, and a text file is UTF-8 without NUL bytes. Anything else is
+  refused before it leaves the server.
+- **Size.** At most `RBAC_EXTRACT_MAX_BYTES` bytes after decoding (default
+  10 MiB, at most 50 MiB); the extracted text is bound by the 1000000
+  characters of `text`. The server raises the request body limit of its MCP
+  transport to fit a file of that size as base64.
+- **Extraction.** PDF, DOCX and ODT go to the extraction service at
+  `RBAC_EXTRACT_URL`, an Apache Tika server: `PUT {RBAC_EXTRACT_URL}/tika` with
+  the declared `Content-Type` and `Accept: text/plain`. Text and Markdown files
+  are read as UTF-8 by the server itself. Without `RBAC_EXTRACT_URL` no file is
+  taken (`extraction_unavailable`); `text` keeps working.
+- **What is stored.** Only the text, as for `text`. The title defaults to the
+  file name (its last part, without control characters); `metadata` gains
+  `file_name`, `media_type` and `bytes`. The file is held in memory only, never
+  written to disk, and neither its name nor its content appears in a log line,
+  an error message or an audit row.
+- **Refusals** start with a stable code: `invalid_input` (not base64, no name,
+  or `text` and `file` both or neither), `unsupported_file` (type not
+  accepted, content of another type, text not UTF-8, a file the service cannot
+  parse), `file_too_large`, `no_text` (nothing extracted, for example a scanned
+  PDF without text recognition), `extraction_unavailable` and
+  `extraction_failed` (service unreachable or failing). Each refusal of a file
+  is handed to the audit seam with its code (`denied`; `error` for
+  `extraction_failed`), naming the personal collection only.
+
+**Platform contract.** In the papaia core (profile `rag`), the search server
+joins the network of the extraction service and gets
+`RBAC_EXTRACT_URL=http://<tika service>:9998`; the extraction service itself
+needs no route to anything else. The declaration of `add_personal_document` in
+the core's `qdrant.collections` entry carries the `file` property as in
+`src/mcp_app/operations.json`, so clients can tell from the catalog whether
+the server takes files.
 
 **Rights of the person.** `export_personal_data` and `erase_personal_data` are
 the only way to another person's personal collection. They exist for requests
@@ -538,6 +588,9 @@ Important variables:
 | `PERSONAL_EMBEDDING_MODEL` | Embedding model of new personal collections (default: none, no personal collection is created) |
 | `PERSONAL_DATA_CLASS` | Data class recorded for a new personal collection (default `personal`) |
 | `PERSONAL_CHUNK_SIZE` / `PERSONAL_CHUNK_OVERLAP` | Characters per piece of a personal document and their overlap (default 2000 / 200) |
+| `RBAC_EXTRACT_URL` | Base URL of the extraction service (Apache Tika server) for files of personal documents; empty (default): no file is taken |
+| `RBAC_EXTRACT_MAX_BYTES` | Largest file of a personal document in bytes, decoded (default 10485760, at most 52428800) |
+| `RBAC_EXTRACT_TIMEOUT` | Seconds the extraction service may take for one file (default 60) |
 
 ### Run
 

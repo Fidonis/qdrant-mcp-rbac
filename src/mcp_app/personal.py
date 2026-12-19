@@ -5,9 +5,10 @@ the validated token (:mod:`auth.personal`). The caller's Qdrant token holds no
 rule for it, so these tools reach Qdrant with the server's service token, and
 every query, scroll, count and delete carries the filter ``owner_sub == sub``.
 
-* ``add_personal_document``: a text (a file converted to text, a note) is cut
-  into pieces (:func:`mcp_app.documents.chunk_text`), embedded on the server
-  and stored; the first document creates the collection with
+* ``add_personal_document``: a text (a note, or a file the server converts
+  to text through :mod:`mcp_app.extract`) is cut into pieces
+  (:func:`mcp_app.documents.chunk_text`), embedded on the server and
+  stored; the first document creates the collection with
   ``PERSONAL_EMBEDDING_MODEL`` and the data class ``PERSONAL_DATA_CLASS``.
   The same ``document_id`` again replaces the document.
 * ``list_personal_documents``, ``search_personal_documents`` and
@@ -48,6 +49,7 @@ from config import Settings
 from qdrant import meta as qmeta
 
 from . import documents as docs
+from . import extract
 
 # Points of one document read at a time for an export.
 _PAGE = 256
@@ -146,25 +148,44 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
     meta_collection = settings.embedding_meta_collection
 
     async def add_personal_document(
-        text: str,
+        text: str | None = None,
+        file: dict[str, Any] | None = None,
         document_id: str | None = None,
         title: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Add a document to your personal collection, which only you can read.
 
-        ``text`` is the document as text (a note, or a file converted to text);
-        the server cuts it into pieces and embeds them. ``document_id`` names
-        the document (a new one is made when left out); the same id again
-        replaces the document. ``title`` and ``metadata`` are stored with it.
-        The first document creates the collection. Answers
+        Give either ``text`` (a note, or a file already converted to text) or
+        ``file`` (``{name, content_base64, media_type}``: PDF, DOCX, ODT, plain
+        text or Markdown), which the server converts to text itself when it is
+        set up for files. The server cuts the text into pieces and embeds
+        them. ``document_id`` names the document (a new one is made when left
+        out); the same id again replaces the document. ``title`` and
+        ``metadata`` are stored with it; for a file the title defaults to the
+        file name and ``metadata`` gains ``file_name``, ``media_type`` and
+        ``bytes``. The first document creates the collection. Answers
         ``{document_id, chunks, data_class}``.
         """
         operation = "add_personal_document"
-        if not text.strip():
-            raise ToolError("invalid_input: text: must contain more than whitespace")
+        if (text is None) == (file is None):
+            raise ToolError("invalid_input: text: give either text or file")
         sub = _owner()
         name = collection_for(sub)
+        if file is not None:
+            try:
+                read = await extract.file_text(file, settings)
+            except extract.FileRefusedError as exc:
+                result = "error" if exc.code == "extraction_failed" else "denied"
+                await hooks.audit(operation, "write", result, ref=hooks.collection_ref(name),
+                                  error_code=exc.code)  # fmt: skip
+                raise ToolError(str(exc)) from None
+            text = read.text
+            title = title or read.name
+            metadata = {**(metadata or {}), "file_name": read.name,
+                        "media_type": read.media_type, "bytes": read.size}  # fmt: skip
+        if text is None or not text.strip():
+            raise ToolError("invalid_input: text: must contain more than whitespace")
         doc_id = document_id or str(uuid.uuid4())
         pieces = docs.chunk_text(
             text, size=settings.personal_chunk_size, overlap=settings.personal_chunk_overlap

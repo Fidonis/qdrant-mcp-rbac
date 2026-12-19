@@ -45,7 +45,7 @@ STANDARD = {"describe_access", "check_access"}
 TOOLS_TEXT: dict[str, dict[str, bool]] = {
     "upsert_documents": {"collection": True, "documents": True},
     "add_personal_document": {
-        "text": True, "document_id": False, "title": False, "metadata": False,
+        "text": False, "file": False, "document_id": False, "title": False, "metadata": False,
     },
     "list_personal_documents": {"limit": False, "offset": False},
     "search_personal_documents": {"query": True, "limit": False},

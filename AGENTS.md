@@ -34,6 +34,7 @@ qdrant-mcp-rbac/
 │   │   ├── operations.json # Declared operations of catalog entry qdrant.collections
 │   │   ├── operations.py   # Loads them; checks every call against its input schema
 │   │   ├── personal.py     # Personal tools: own documents, export and erase by subject
+│   │   ├── extract.py      # Files of personal documents: types, magic bytes, size, Tika
 │   │   ├── access.py       # describe_access / check_access: the caller's own rights
 │   │   ├── retrieval.py    # Paged documents, page citations, hybrid and keyword search, reranking
 │   │   ├── audit_ref.py    # Reversible object ids of audit rows (grants, collections)
@@ -47,6 +48,7 @@ qdrant-mcp-rbac/
 │   ├── conftest.py         # The whole app over MCP, with a fake Qdrant
 │   ├── fakes/oidc.py       # In-process OIDC issuer: RSA keypair, JWKS, token minting
 │   ├── fakes/embeddings.py # Bag-of-words embeddings endpoint for the documents module
+│   ├── fakes/files.py      # PDF, DOCX and ODT built in memory
 │   ├── test_access.py      # describe_access / check_access
 │   ├── test_doc_filter.py  # Unit tests for document-level filter building
 │   ├── test_facet.py       # Faceting (document inventory) tests
@@ -211,6 +213,8 @@ uv run pytest -q
 | `tests/test_oidc_validator.py` | OIDC validation: signature, expiry, audience, issuer, key rotation, algorithm confusion |
 | `tests/test_personal.py` | Personal collections: names, pieces, no generic tool or grant opens one, listings leave them out, the owner filter on every call, export and erase by subject audited |
 | `tests/test_documents_qdrant.py` | `upsert_documents` and personal collections against a real Qdrant, including `search_my_collections` finding only the caller's own personal documents (skipped without one) |
+| `tests/test_extract.py` | Files for `add_personal_document`: types and magic bytes, size, base64, names, a fake Tika (request, answer codes, unreachable), text files read locally, refusals with stable codes and their audit rows, nothing stored on refusal, the transport body limit |
+| `tests/test_extract_tika.py` | PDF, DOCX and ODT against a real Apache Tika server, damaged files (skipped without `TIKA_URL`) |
 | `tests/test_operations.py` | Declared operations: `tools/list` against `operations.json`, annotations, unchanged parameters, `invalid_input` refusals, every tool answering |
 | `tests/test_hybrid.py` | Hybrid query (rights filter on every prefetch), dense fallback, class header, keyword search, full-text index only for global manage |
 | `tests/test_my_collections.py` | `search_my_collections`: readable collections only, rights per collection, models, refusals, skips, rank fusion, the caller's own personal collection (owner filter, `personal` marker, skipped above the route class) |
@@ -234,6 +238,15 @@ docker run -d --name qdrant-it -p 127.0.0.1:6333:6333 \
   qdrant/qdrant:v1.18.1
 cd src
 QDRANT_URL=http://127.0.0.1:6333 QDRANT_JWT_SECRET=<secret> uv run pytest -q
+```
+
+The extraction test needs an Apache Tika server at `TIKA_URL`; run it before
+changing `mcp_app/extract.py`:
+
+```bash
+docker run -d --name tika-it -p 127.0.0.1:9998:9998 apache/tika:3.2.3.0
+cd src
+TIKA_URL=http://127.0.0.1:9998 uv run pytest -q ../tests/test_extract_tika.py
 ```
 
 ---
@@ -324,6 +337,7 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
 | `RBAC_IDENTITY_GROUP_DENYLIST` | Glob patterns of groups that never count |
 | `PERSONAL_EMBEDDING_MODEL` | Embedding model of new personal collections (empty: none is created) |
 | `PERSONAL_DATA_CLASS` | Data class of new personal collections (default: `personal`) |
+| `RBAC_EXTRACT_URL` / `RBAC_EXTRACT_MAX_BYTES` / `RBAC_EXTRACT_TIMEOUT` | Extraction service (Apache Tika server) for files of personal documents (empty: no file is taken), largest file (default 10 MiB, at most 50 MiB) and timeout (default 60 s) |
 
 ---
 
@@ -349,4 +363,10 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
   `owner_sub` filter on every query, scroll, count and delete; only
   `export_personal_data` and `erase_personal_data` (global manage, audited)
   take another subject.
+- **Files of personal documents stay in memory.** `mcp_app/extract.py` checks
+  type, magic bytes and size before anything is sent to the extraction
+  service, never writes the file to disk and never puts its name or content
+  into a log line, an error message or an audit row. Keep the size ceiling of
+  `RBAC_EXTRACT_MAX_BYTES`, the `maxLength` of `content_base64` in
+  `operations.json` and `request_body_limit()` in `mcp_app/server.py` in step.
 - **Copyleft dependencies are not accepted.** The CI license-check workflow rejects runtime dependencies under GPL, LGPL, AGPL, EUPL, and similar licences; a package offering several licences passes when one of them is permissive. See `CONTRIBUTING.md` for the full list.

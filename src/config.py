@@ -126,6 +126,17 @@ class Settings(BaseSettings):
     personal_chunk_size: int = Field(default=2000, ge=200, le=20000)
     personal_chunk_overlap: int = Field(default=200, ge=0, le=10000)
 
+    # Files for personal documents (mcp_app/extract.py). Base URL of the
+    # platform's extraction service, an Apache Tika server (`PUT /tika`);
+    # empty: `add_personal_document` takes no file, text keeps working.
+    rbac_extract_url: str = ""
+    # Largest file taken, in bytes (decoded). The ceiling keeps the request
+    # within the transport limit derived from it (mcp_app/server.py) and the
+    # declared schema (`content_base64` at most 69905068 characters).
+    rbac_extract_max_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=50 * 1024 * 1024)
+    # Seconds the extraction service may take for one file.
+    rbac_extract_timeout: float = Field(default=60.0, gt=0, le=600)
+
 
 def split_list(value: str) -> list[str]:
     """Split a comma-separated setting into its non-empty, stripped items."""

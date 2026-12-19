@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from functools import partial
+from typing import Any
 
 from fastmcp import FastMCP
+from mcp.server.streamable_http_manager import DEFAULT_MAX_REQUEST_BODY_SIZE
+from mcp.server.transport_security import RequestBodyLimitMiddleware
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -19,6 +24,9 @@ from .middleware import OIDCAuthMiddleware
 from .tools import register_tools
 
 logger = logging.getLogger(__name__)
+
+# Room for the JSON-RPC frame and the other arguments around a file.
+_FRAME_BYTES = 1024 * 1024
 
 
 def _build_components(
@@ -84,12 +92,55 @@ async def _health(_request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok"})
 
 
+def request_body_limit(settings: Settings) -> int:
+    """Largest MCP request body the server reads.
+
+    A file of ``RBAC_EXTRACT_MAX_BYTES`` travels as base64 (four characters
+    per three bytes) inside a JSON-RPC request, which the transport would
+    otherwise cut at its own default of 4 MiB. Never below that default.
+    """
+    encoded = 4 * -(-settings.rbac_extract_max_bytes // 3)
+    return max(DEFAULT_MAX_REQUEST_BODY_SIZE, encoded + _FRAME_BYTES)
+
+
+def _with_body_limit(app: Starlette, limit: int) -> None:
+    """Set the transport's request body limit once its session manager exists.
+
+    The session manager is built when the app starts, with the transport's
+    default limit; nothing passes another one through, so it is raised here.
+    """
+    original: Callable[[Starlette], AbstractAsyncContextManager[Any]] = (
+        app.router.lifespan_context
+    )
+
+    @asynccontextmanager
+    async def lifespan(started: Starlette) -> AsyncIterator[Any]:
+        async with original(started) as state:
+            for route in started.routes:
+                manager = getattr(getattr(route, "endpoint", None), "session_manager", None)
+                guard = getattr(manager, "asgi_app", None)
+                if isinstance(guard, RequestBodyLimitMiddleware):
+                    guard.max_body_size = limit
+                    manager.max_request_body_size = limit  # type: ignore[union-attr]
+                    break
+            else:
+                logger.warning(
+                    "Request body limit of the MCP transport not found; files above "
+                    "about %d bytes are refused by the transport",
+                    DEFAULT_MAX_REQUEST_BODY_SIZE * 3 // 4,
+                )
+            yield state
+
+    app.router.lifespan_context = lifespan
+
+
 def create_app(settings: Settings) -> Starlette:
     """Build the ASGI app: MCP routes + auth middleware + /health."""
     validator, resolver, jwt_builder, service_token_factory = _build_components(settings)
     mcp = create_mcp(settings, resolver, service_token_factory)
 
     app: Starlette = mcp.http_app(path=settings.mcp_path, transport="streamable-http")
+    _with_body_limit(app, request_body_limit(settings))
     app.add_route("/health", _health, methods=["GET"])
     app.add_middleware(
         OIDCAuthMiddleware,
