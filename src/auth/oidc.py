@@ -51,6 +51,13 @@ class OIDCValidator:
 
     Discovery and JWKS responses are cached. On unknown `kid` we refresh the
     JWKS once before failing, to handle key rotation gracefully.
+
+    ``jwks_url`` and ``discovery_url`` let the keys be fetched over an internal
+    address while tokens still name the public issuer. With ``jwks_url`` the
+    keys come from there and no discovery document is read; with only
+    ``discovery_url`` the document is read there and its ``jwks_uri`` is used.
+    In both cases ``iss`` must equal ``issuer_url`` exactly as configured: an
+    internal document may name an internal issuer, which tokens never carry.
     """
 
     def __init__(
@@ -61,8 +68,15 @@ class OIDCValidator:
         http_timeout: float = 10.0,
         transport: httpx.AsyncBaseTransport | None = None,
         claim_mapping: ClaimMapping | None = None,
+        jwks_url: str | None = None,
+        discovery_url: str | None = None,
     ) -> None:
         self._issuer_url = issuer_url.rstrip("/")
+        # The issuer as configured, for the `iss` check when the keys are
+        # fetched internally (some providers end their issuer with a slash).
+        self._configured_issuer = issuer_url
+        self._jwks_url = jwks_url or None
+        self._discovery_url = discovery_url or None
         self._audience = audience
         self._claim_mapping = claim_mapping or ClaimMapping()
         self._jwks_cache_ttl = jwks_cache_ttl
@@ -148,6 +162,8 @@ class OIDCValidator:
         return key
 
     async def _issuer_for_validation(self) -> str:
+        if self._jwks_url or self._discovery_url:
+            return self._configured_issuer
         discovery = await self._get_discovery()
         return cast(str, discovery.get("issuer", self._issuer_url))
 
@@ -164,7 +180,10 @@ class OIDCValidator:
                 and (time.monotonic() - self._discovery_fetched_at) < self._jwks_cache_ttl
             ):
                 return self._discovery
-            url = f"{self._issuer_url}/.well-known/openid-configuration"
+            url = (
+                self._discovery_url
+                or f"{self._issuer_url}/.well-known/openid-configuration"
+            )
             async with self._client() as client:
                 response = await client.get(url)
                 response.raise_for_status()
@@ -180,7 +199,7 @@ class OIDCValidator:
             and (now - self._jwks_fetched_at) < self._jwks_cache_ttl
         ):
             return self._jwks
-        discovery = await self._get_discovery()
+        discovery = {} if self._jwks_url else await self._get_discovery()
         async with self._jwks_lock:
             if (
                 not force_refresh
@@ -188,7 +207,7 @@ class OIDCValidator:
                 and (time.monotonic() - self._jwks_fetched_at) < self._jwks_cache_ttl
             ):
                 return self._jwks
-            jwks_uri = discovery.get("jwks_uri")
+            jwks_uri = self._jwks_url or discovery.get("jwks_uri")
             if not jwks_uri:
                 raise InvalidTokenError("OIDC discovery missing 'jwks_uri'")
             async with self._client() as client:

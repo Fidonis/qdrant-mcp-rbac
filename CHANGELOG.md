@@ -12,6 +12,44 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Notable changes are collected here until the next release is cut. -->
 
+### Added
+- Data class per collection: the field `data_class` of the collection's entry
+  in `_collection_meta`, on the scale of the papaia kit (`public` to
+  `professional_secret`). A collection without it is `internal`; a value off
+  the scale counts as `professional_secret`. `search_collection`,
+  `search_collection_by_text`, `scroll_collection` and `list_documents` refuse
+  a collection above the route class of the request (`class_exceeded`, naming
+  both classes), global manage included. The route class is the header
+  `X-Papaia-Route-Class`, else `RBAC_DEFAULT_ROUTE_CLASS` (default `internal`);
+  a value off the scale counts as `public`, and `RBAC_MAX_ROUTE_CLASS` caps it.
+  The text search sends the class to the embedding endpoint in the header
+  `x-papaia-data-class`.
+- `set_collection_class(collection, data_class)` (global manage) sets the class,
+  merging it into the metadata entry. Declared in `operations.json` ahead of the
+  papaia declaration of `qdrant.collections`.
+- Fenced results: the searches and `scroll_collection` wrap the text fields of
+  every hit (`RBAC_FENCE_FIELDS`) in a random marker per request, named in the
+  field `fence`, and remove chat template control tokens and marker look-alikes
+  from every returned string. Their descriptions say that fenced text is data.
+  `RBAC_FENCE_RESULTS=false` turns it off.
+- `papaia.audit/1` rows for every read of stored content (with the hit count),
+  every refusal of such a read and every `grant_access`, `revoke_access` and
+  `set_collection_class`, without query, filter or content. They go into a
+  SQLite outbox (`AUDIT_OUTBOX_PATH`, the image's volume
+  `/var/lib/qdrant-mcp-rbac`) and are delivered to `papaia-audit` with the
+  certificate in `AUDIT_TLS_DIR` (source `mcp-qdrant`, `AUDIT_SOURCE`).
+- The papaia kit 0.4.0, vendored with its SHA-256 (`src/kit.lock`).
+
+### Changed
+- Python 3.12 is the minimum (the papaia kit requires it); the image already
+  ran 3.12.
+- `list_collections` adds `data_classes` and `route_class`;
+  `get_collection_info` adds `data_class`. `describe_access` is unchanged.
+- Payloads returned by the searches and `scroll_collection` are fenced by
+  default, so their `text` fields carry the marker lines.
+- The demo bootstrap merges the metadata entry instead of replacing it, so a
+  re-run keeps the data class.
+
 ### Security
 - The image raises `login.defs` and `passwd` to exactly 1:4.17.5-0+deb13u1
   (CVE-2026-135901, CVE-2026-150246). Debian replaced the version pinned

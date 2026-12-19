@@ -22,6 +22,11 @@ from auth.models import CollectionAccess, OIDCClaims
 from auth.oidc import OIDCValidator
 from config import Settings
 from mcp_app.server import create_app
+from qdrant.meta import meta_point_id
+
+# The test client's own class, kept before a test replaces httpx.AsyncClient
+# for the embeddings endpoint.
+_HTTP_CLIENT = httpx.AsyncClient
 
 ADMIN_ROLE = "qdrant-admin"
 ACL_COLLECTION = "_rbac_acl"
@@ -50,6 +55,15 @@ class FakeQdrant:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         # The payload of the one point searches and scrolls return.
         self.payload: dict[str, Any] = {"source": "a.md"}
+        # The one document source list_documents returns.
+        self.facet_value = "a.md"
+        # Entries of the metadata collection per collection name (None: no
+        # entry), and the entry of every other collection.
+        self.meta: dict[str, dict[str, Any] | None] = {}
+        self.default_meta: dict[str, Any] | None = {
+            "embedding_model": "test-embed",
+            "vector_dimension": 2,
+        }
 
     def _record(self, name: str, **kwargs: Any) -> None:
         self.calls.append((name, kwargs))
@@ -83,7 +97,7 @@ class FakeQdrant:
 
     async def facet(self, **kwargs: Any) -> Any:
         self._record("facet", **kwargs)
-        return SimpleNamespace(hits=[SimpleNamespace(value="a.md", count=2)])
+        return SimpleNamespace(hits=[SimpleNamespace(value=self.facet_value, count=2)])
 
     async def upsert(self, **kwargs: Any) -> Any:
         self._record("upsert", **kwargs)
@@ -98,9 +112,27 @@ class FakeQdrant:
         return None
 
     async def retrieve(self, **kwargs: Any) -> Any:
-        # The embedding metadata of a collection (qdrant.meta.read_meta).
+        # The embedding metadata of a collection (qdrant.meta.read_meta). An
+        # entry of ``meta`` replaces the default entry of that collection.
         self._record("retrieve", **kwargs)
-        return [SimpleNamespace(payload={"embedding_model": "test-embed", "vector_dimension": 2})]
+        points = []
+        for point_id in kwargs["ids"]:
+            name = self._meta_names().get(str(point_id))
+            payload = self.meta.get(name, self.default_meta) if name else self.default_meta
+            if payload is not None:
+                points.append(SimpleNamespace(id=point_id, payload=dict(payload)))
+        return points
+
+    async def set_payload(self, **kwargs: Any) -> Any:
+        self._record("set_payload", **kwargs)
+        return SimpleNamespace(status="completed", operation_id=9)
+
+    async def create_collection(self, **kwargs: Any) -> Any:
+        self._record("create_collection", **kwargs)
+        return True
+
+    def _meta_names(self) -> dict[str, str]:
+        return {meta_point_id(name): name for name in [*self.collections, *self.meta]}
 
 
 class McpClient:
@@ -110,6 +142,8 @@ class McpClient:
         self.http = http
         self.session: str | None = None
         self._id = 0
+        # Sent with every request, e.g. X-Papaia-Route-Class.
+        self.extra_headers: dict[str, str] = {}
 
     async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         self._id += 1
@@ -136,6 +170,7 @@ class McpClient:
         }
         if self.session:
             headers["Mcp-Session-Id"] = self.session
+        headers.update(self.extra_headers)
         return headers
 
     async def initialize(self) -> None:
@@ -230,7 +265,7 @@ def mcp_client(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Any]:
         transport = httpx.ASGITransport(app=app)
         async with (
             app.router.lifespan_context(app),
-            httpx.AsyncClient(transport=transport, base_url="http://testserver") as http,
+            _HTTP_CLIENT(transport=transport, base_url="http://testserver") as http,
         ):
             client = McpClient(http)
             await client.initialize()

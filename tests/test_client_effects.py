@@ -5,14 +5,21 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import ADMIN_ROLE, error_text, make_settings, structured
+from fakes.embeddings import Embeddings
 from fastmcp.exceptions import ToolError
+from papaia_kit.audit import validate_event
 from pydantic import ValidationError
+from test_personal import OWN, PERSONAL_SETTINGS, PersonalQdrant
 
+import mcp_app.tools
 from auth.models import CollectionAccess
 from mcp_app.client_effects import (
     CLIENT_EFFECTS,
@@ -59,11 +66,19 @@ def test_client_effects_agree_with_the_declared_effects() -> None:
     for name, operation in OPERATIONS.items():
         effect = CLIENT_EFFECT_OF[name]
         assert effect in (expected[operation.effect], "manage"), name
-    admin = {"list_acl", "grant_access", "revoke_access", "refresh_acl"}
+    admin = {"list_acl", "grant_access", "revoke_access", "refresh_acl",
+             "set_collection_class", "export_personal_data", "erase_personal_data"}
     assert {n for n, e in CLIENT_EFFECT_OF.items() if e == "manage"} == admin
     assert CLIENT_EFFECT_OF["upsert_points"] == "w"
     assert CLIENT_EFFECT_OF["delete_points"] == "d"
     assert CLIENT_EFFECT_OF["describe_access"] == CLIENT_EFFECT_OF["check_access"] == "r"
+    for name in ("search_my_collections", "search_collection_by_keyword", "read_document",
+                 "list_personal_documents", "search_personal_documents",
+                 "export_personal_documents"):
+        assert CLIENT_EFFECT_OF[name] == "r", name
+    for name in ("upsert_documents", "add_personal_document"):
+        assert CLIENT_EFFECT_OF[name] == "w", name
+    assert CLIENT_EFFECT_OF["delete_personal_document"] == "d"
 
 
 @pytest.mark.parametrize(
@@ -259,7 +274,7 @@ async def test_reading_client_cannot_write_with_an_admin_person(
         async with mcp_client(
             [ADMIN_ROLE], collections=["c"], azp="flow-engine", settings=settings
         ) as (mcp, qdrant):
-            assert structured(await mcp.call("list_collections", {})) == {"collections": ["c"]}
+            assert structured(await mcp.call("list_collections", {}))["collections"] == ["c"]
             assert structured(await mcp.call("scroll_collection", {"collection": "c"}))
             assert structured(await mcp.call("describe_access", {}))
             for name, arguments, effect in [
@@ -355,3 +370,61 @@ async def test_without_configuration_nothing_changes(mcp_client: Any) -> None:
         assert structured(await mcp.call("delete_points", DELETE))
         assert structured(await mcp.call("refresh_acl", {})) == {"status": "invalidated"}
     assert len(qdrant.called("upsert")) == 1
+
+
+async def test_personal_documents_follow_the_client_effects(
+    mcp_client: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Acceptance of #126: a client paired rwd adds and deletes personal
+    # documents; a client paired r reads them only, and each refusal is a row.
+    path = tmp_path / "client-effects.json"
+    _write(path, {"papaia-me": ["r", "w", "d"], "flow-engine": ["r"]})
+    outbox = tmp_path / "outbox.sqlite3"
+    settings = {**PERSONAL_SETTINGS, "rbac_client_effects_file": str(path),
+                "audit_outbox_path": str(outbox)}
+    qdrant = PersonalQdrant([OWN])
+
+    @asynccontextmanager
+    async def fake_client(url: str, jwt_token: str) -> AsyncIterator[PersonalQdrant]:
+        yield qdrant
+
+    answers: dict[str, Any] = {}
+    for azp in ("papaia-me", "flow-engine"):
+        async with mcp_client(["nobody"], {}, azp=azp, settings=settings) as (mcp, _):
+            monkeypatch.setattr(mcp_app.tools, "qdrant_client", fake_client)
+            Embeddings().install(monkeypatch)
+            mcp.extra_headers = {"X-Papaia-Route-Class": "personal"}
+            answers[azp] = {
+                "add": await mcp.call("add_personal_document", {
+                    "text": "alpha beta", "document_id": "d1"}),
+                "search": await mcp.call("search_personal_documents", {"query": "alpha"}),
+                "delete": await mcp.call("delete_personal_document", {"document_id": "d1"}),
+                "upsert": await mcp.call("upsert_documents", {
+                    "collection": "c", "documents": [{"id": 1, "text": "x"}]}),
+            }
+    writer, reader = answers["papaia-me"], answers["flow-engine"]
+    assert structured(writer["add"])["document_id"] == "d1"
+    assert structured(writer["delete"])["deleted"] is True
+    assert structured(reader["search"])["count"] >= 0
+    for name, effect in (("add", "w"), ("delete", "d"), ("upsert", "w")):
+        assert error_text(reader[name]) == (
+            "forbidden: the calling client 'flow-engine' is not released for effect "
+            f"'{effect}', which '{_TOOL[name]}' requires"
+        ), name
+    assert len(qdrant.called("upsert")) == 1
+    with sqlite3.connect(outbox) as conn:
+        rows = [json.loads(b) for (b,) in conn.execute(
+            "SELECT body FROM audit_outbox ORDER BY source_seq")]
+    denied = [r for r in rows if r.get("error_code") == ERROR_CODE]
+    for row in denied:
+        validate_event(row)
+        assert row["azp"] == "flow-engine" and row["result"] == "denied"
+    assert [(r["operation"], r["effect"]) for r in denied] == [
+        ("add_personal_document", "write"),
+        ("delete_personal_document", "delete"),
+        ("upsert_documents", "write"),
+    ]
+
+
+_TOOL = {"add": "add_personal_document", "delete": "delete_personal_document",
+         "upsert": "upsert_documents"}

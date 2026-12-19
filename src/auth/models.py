@@ -9,7 +9,10 @@ from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
     model_serializer,
+    model_validator,
 )
+
+from .holders import holder_type
 
 QdrantAccessLevel = Literal["r", "rw", "m"]
 DocPolicyDefault = Literal["allow", "deny"]
@@ -21,7 +24,8 @@ class OIDCClaims(BaseModel):
 
     sub: str
     # Authorized party: the client the token was issued to. It selects the
-    # effects released for the calling client (mcp_app/client_effects.py).
+    # effects released for the calling client (mcp_app/client_effects.py) and
+    # is named in the audit rows.
     azp: str | None = None
     email: str | None = None
     email_verified: bool = False
@@ -66,14 +70,20 @@ class DocPolicy(BaseModel):
     # collection (see auth/identity.py). Releases that predate it reject the
     # unknown field and skip the whole grant, which keeps a rollback closed.
     identity_filter: Literal["v1"] | None = None
+    # Set by the server, never by a caller, on every grant held by a group or a
+    # person (see auth/holders.py), for the same reason: releases that predate
+    # it skip the grant instead of reading ``group:/x`` as a role name.
+    holder: Literal["group", "user"] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_marker(self, handler: SerializerFunctionWrapHandler) -> Any:
-        # Without the marker the stored shape stays exactly what earlier
+        # Without the markers the stored shape stays exactly what earlier
         # releases (and other writers of the ACL collection) read and write.
         data = handler(self)
-        if isinstance(data, dict) and data.get("identity_filter") is None:
-            data.pop("identity_filter", None)
+        if isinstance(data, dict):
+            for marker in ("identity_filter", "holder"):
+                if data.get(marker) is None:
+                    data.pop(marker, None)
         return data
 
 
@@ -89,7 +99,13 @@ class CollectionAccess(BaseModel):
 
 
 class AclEntry(BaseModel):
-    """A single role-grant stored as a point in the ACL collection.
+    """A single grant stored as a point in the ACL collection.
+
+    The holder is a role, a group or a person (see :mod:`auth.holders`). A
+    grant for a group or a person carries the marker ``holder`` in its
+    ``doc_policy``; a grant whose marker does not fit the prefix of ``role``
+    is refused, so a ``group:`` or ``user:`` holder stored without it (or a
+    role carrying it) is skipped like any other malformed grant.
 
     For ``access == 'm'`` the ``collection`` field is informational only — the
     JWT builder collapses such a grant to a global manage token. Convention:
@@ -104,10 +120,18 @@ class AclEntry(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    # The holder: a role name, ``group:<path>`` or ``user:<sub>`` (auth/holders.py).
     role: str = Field(min_length=1)
     collection: str = Field(min_length=1)
     access: QdrantAccessLevel
     doc_policy: DocPolicy | None = None
+
+    @model_validator(mode="after")
+    def _holder_marker_fits_prefix(self) -> AclEntry:
+        marker = self.doc_policy.holder if self.doc_policy is not None else None
+        if (marker or "role") != holder_type(self.role):
+            raise ValueError(f"holder marker {marker!r} does not fit the holder {self.role!r}")
+        return self
 
 
 class QdrantToken(BaseModel):
