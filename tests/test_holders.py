@@ -94,7 +94,7 @@ def test_marker_must_fit_the_prefix(role: str, kind: Any) -> None:
 
 
 class _DocPolicyBefore(BaseModel):
-    """DocPolicy as releases 0.2.0 to 0.6.0 declare it (unknown fields refused)."""
+    """DocPolicy as releases 0.2.0 to 0.5.3 declare it (unknown fields refused)."""
 
     model_config = ConfigDict(extra="forbid")
     default: str

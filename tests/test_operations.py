@@ -63,7 +63,7 @@ TOOLS_07: dict[str, dict[str, bool]] = {
         "query_filter": False, "with_payload": False,
     },
 }
-# Added in 0.6.0.
+# Added in 0.7.0 (with the data class).
 ADDED_06 = {"set_collection_class"}
 
 
