@@ -26,6 +26,15 @@ based on merged pull requests; this file mirrors the published releases.
   into `releases/**`. With pip-licenses unpinned, the authors of seven packages
   had changed between two runs, so the check on `main` stayed red.
 
+## [0.5.3] - 2026-12-16
+
+### Security
+- The image raises `login.defs` and `passwd` to exactly 1:4.17.5-0+deb13u1
+  (CVE-2026-150246, HIGH; DSA-6714-1). Debian replaced the version pinned
+  before in its archive, so 0.5.2 can no longer be built from its source.
+- Nothing else changes: the base digest, the dependencies and the other
+  package upgrades stay as in 0.5.2.
+
 ## [0.5.2] - 2026-12-12
 
 ### Security
@@ -194,7 +203,8 @@ based on merged pull requests; this file mirrors the published releases.
   LLM to use `list_documents` for inventory questions and forbids fabricating
   document names
 
-[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.2...main
+[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.3...main
+[0.5.3]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.4.3...v0.5.0
