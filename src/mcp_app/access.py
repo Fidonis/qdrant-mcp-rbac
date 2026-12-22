@@ -1,9 +1,10 @@
 """The standard operations ``describe_access`` and ``check_access``.
 
 Both answer with the caller's own rights as this server enforces them: the
-roles in the token select grants in the ACL collection, and each grant gives
-rights on one collection. Answers carry ids (collection names, role names) and
-rights only, never a point, a payload or a vector.
+roles, the groups and the subject in the token select grants in the ACL
+collection (:mod:`auth.holders`), and each grant gives rights on one
+collection. Answers carry ids (collection names, grant holders) and rights
+only, never a point, a payload or a vector.
 
 Rights on a ``collection`` follow the access level of the caller's grant:
 
@@ -17,9 +18,9 @@ Rights on a ``collection`` follow the access level of the caller's grant:
 A ``doc_policy`` on a grant narrows which points a read returns, not the
 right itself. Neither does the identity filter (:mod:`auth.identity`), but on
 an identity collection the write tools are refused without global manage, so
-``rw`` gives ``read`` only there. Rights on an ``acl_grant`` (the grants of one role, the resource
-of ``grant_access`` and ``revoke_access``) are held with global manage only,
-for every role.
+``rw`` gives ``read`` only there. Rights on an ``acl_grant`` (the grants of one holder: a role,
+``group:<path>`` or ``user:<sub>``; the resource of ``grant_access`` and
+``revoke_access``) are held with global manage only, for every holder.
 
 Only collections that exist count, and the server's own collections (the ACL
 and the embedding metadata) are none of the caller's resources. So a
@@ -40,7 +41,7 @@ from auth.models import QdrantAccessLevel, QdrantToken
 Right = Literal["read", "write", "delete"]
 RIGHTS: tuple[Right, ...] = ("read", "write", "delete")
 CHECK_MAX = 100
-# describe_access names the grants of every role with this pattern.
+# describe_access names the grants of every holder with this pattern.
 EVERY_ROLE = "*"
 
 _RIGHTS_OF_ACCESS: dict[QdrantAccessLevel, tuple[Right, ...]] = {

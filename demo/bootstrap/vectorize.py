@@ -240,21 +240,25 @@ def upsert_meta_entry(
     embedding_model: str,
     vector_dimension: int,
 ) -> None:
-    """Write or refresh the meta record for ``collection_name``."""
+    """Write or refresh the meta record for ``collection_name``.
+
+    A ``data_class`` set on the record (``set_collection_class``) is kept: the
+    record is merged, never replaced, so a re-run does not lower the class.
+    """
     point_id = str(uuid.uuid5(_META_NAMESPACE, collection_name))
+    payload = {
+        "collection": collection_name,
+        "embedding_model": embedding_model,
+        "vector_dimension": vector_dimension,
+    }
+    if client.retrieve(collection_name=meta_collection, ids=[point_id]):
+        client.set_payload(
+            collection_name=meta_collection, payload=payload, points=[point_id], wait=True
+        )
+        return
     client.upsert(
         collection_name=meta_collection,
-        points=[
-            PointStruct(
-                id=point_id,
-                vector=_META_VECTOR,
-                payload={
-                    "collection": collection_name,
-                    "embedding_model": embedding_model,
-                    "vector_dimension": vector_dimension,
-                },
-            )
-        ],
+        points=[PointStruct(id=point_id, vector=_META_VECTOR, payload=payload)],
         wait=True,
     )
 

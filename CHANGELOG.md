@@ -12,19 +12,109 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Notable changes are collected here until the next release is cut. -->
 
-### Security
-- The image raises `login.defs` and `passwd` to exactly 1:4.17.5-0+deb13u1
-  (CVE-2026-135901, CVE-2026-150246). Debian replaced the version pinned
-  before in its archive, so the image could no longer be built.
+## [0.7.0] - 2026-12-20
+
+A feature release, the first after 0.5.3; the version 0.6.0 was not released
+on its own and is part of it. Grants, the ACL and the collections of 0.5.x are
+used as they are. Every new setting is off or keeps the former behaviour until
+configured, except the fence around returned text (on by default).
+
+### Added
+- Data class per collection: the field `data_class` of the collection's entry
+  in `_collection_meta`, on the scale of the papaia kit (`public` to
+  `professional_secret`). A collection without it is `internal`; a value off
+  the scale counts as `professional_secret`. `search_collection`,
+  `search_collection_by_text`, `scroll_collection` and `list_documents` refuse
+  a collection above the route class of the request (`class_exceeded`, naming
+  both classes), global manage included. The route class is the header
+  `X-Papaia-Route-Class`, else `RBAC_DEFAULT_ROUTE_CLASS` (default `internal`);
+  a value off the scale counts as `public`, and `RBAC_MAX_ROUTE_CLASS` caps it.
+  The text search sends the class to the embedding endpoint in the header
+  `x-papaia-data-class` (#110).
+- `set_collection_class(collection, data_class)` (global manage) sets the class,
+  merging it into the metadata entry.
+- Fenced results: the searches and `scroll_collection` wrap the text fields of
+  every hit (`RBAC_FENCE_FIELDS`) in a random marker per request, named in the
+  field `fence`, and remove chat template control tokens and marker look-alikes
+  from every returned string and payload key. Their descriptions say that
+  fenced text is data.
+  `RBAC_FENCE_RESULTS=false` turns it off (#111).
+- `papaia.audit/1` rows for every read of stored content (with the hit count),
+  every refused tool call and every `grant_access`, `revoke_access` and
+  `set_collection_class`, without query, filter or content. They go into a
+  SQLite outbox (`AUDIT_OUTBOX_PATH`, the image's volume
+  `/var/lib/qdrant-mcp-rbac`) and are delivered to `papaia-audit` with the
+  certificate in `AUDIT_TLS_DIR` (source `mcp-qdrant`, `AUDIT_SOURCE`).
+  Holders and collections are encoded reversibly in the object ids, also where
+  a name looks like a token value (#112, #121).
+- Grants for groups (`group:<path>`) and persons (`user:<sub>`) next to roles,
+  marked with `doc_policy.holder`; `list_acl` and `grant_access` answer with a
+  derived `holder_type` (#113).
+- `search_my_collections`: one text query over every collection the caller may
+  read, the caller's own personal collection included, merged by reciprocal
+  rank fusion; a collection whose query cannot be embedded is listed in
+  `skipped` (#109, #125).
+- Optional reranking of the text searches (`RERANK_MODEL`,
+  `RERANK_CANDIDATES`, `RERANK_API_URL`); without an answer the search order
+  is kept (#115).
+- `read_document` reads one document in order, paged, and hits carry
+  `page_start` / `page_end` for citations (#116).
+- Hybrid search with rank fusion on collections with the sparse vector
+  `text-sparse` (`SEARCH_HYBRID`), and the exact keyword search
+  `search_collection_by_keyword` (`SEARCH_TEXT_FIELD`) (#114).
+- `OIDC_JWKS_URL` / `OIDC_DISCOVERY_URL` for an internal address of the
+  signing keys (#122).
+- `upsert_documents` writes documents as text, embedded on the server with the
+  collection's model and class; a hybrid collection gets the keyword vector
+  too (#118).
+- Personal collections keyed on the token subject (`PERSONAL_EMBEDDING_MODEL`,
+  `PERSONAL_DATA_CLASS`, `PERSONAL_CHUNK_SIZE`, `PERSONAL_CHUNK_OVERLAP`):
+  `add_personal_document`, `list_personal_documents`,
+  `search_personal_documents`, `export_personal_documents`,
+  `delete_personal_document`, and for global manage `export_personal_data`
+  and `erase_personal_data` (#117). `metadata` of a document holds at most
+  16384 bytes as JSON.
+- `add_personal_document` takes a PDF, DOCX, ODT, text or Markdown file,
+  extracted on the server through Apache Tika (`RBAC_EXTRACT_URL`,
+  `RBAC_EXTRACT_MAX_BYTES`, `RBAC_EXTRACT_TIMEOUT`); without
+  `RBAC_EXTRACT_URL` files are refused.
+- Tools per calling client: each tool needs one client effect (`r`, `w`, `d`,
+  `manage`), and the calling client (`azp`) may use only the effects released
+  for it (`RBAC_CLIENT_EFFECTS`, `RBAC_CLIENT_EFFECTS_FILE`,
+  `RBAC_UNKNOWN_CLIENT_EFFECTS`, `RBAC_CLIENT_EFFECTS_STRICT`). Without these
+  settings nothing changes (#126).
+- The papaia kit 0.4.0, vendored with its SHA-256 (`src/kit.lock`).
 
 ### Changed
+- Python 3.12 is the minimum (the papaia kit requires it); the image already
+  ran 3.12.
+- `list_collections` adds `data_classes` and `route_class`;
+  `get_collection_info` adds `data_class`. `describe_access` is unchanged.
+- Payloads returned by the searches and `scroll_collection` are fenced by
+  default, so their `text` fields carry the marker lines.
+- The data tools refuse the system collections (ACL grants, metadata) for reads
+  as well, global manage included; `list_acl` shows the grants.
+- Every tool that takes a collection, and `grant_access`, refuse a name the URL
+  of the Qdrant request would change (`/`, `?`, `#`, control characters, `%` with
+  two hex digits, `.` and `..`). Such a name reached another collection than the
+  one checked.
+- A write refused on a system or identity collection leaves an audit row.
+- The demo bootstrap merges the metadata entry instead of replacing it, so a
+  re-run keeps the data class.
 - The license workflow is read-only and no longer pushes a refreshed
   `THIRD_PARTY_LICENSES.md` to a branch of its own after a push to `main`.
   It pins uv 0.13.6 and pip-licenses 5.5.5, fails a pull request whose
   `THIRD_PARTY_LICENSES.md` differs from the list
   `scripts/third-party-licenses.sh` generates, and also runs on pull requests
-  into `releases/**`. With pip-licenses unpinned, the authors of seven packages
-  had changed between two runs, so the check on `main` stayed red.
+  into `releases/**`.
+
+### Notes
+- After a rollback to 0.5.x, group and person grants are skipped, not read as
+  role names.
+- A rollback to 0.5.x drops the protection of personal collections, data classes
+  and client effects: global manage can list and read personal collections with
+  the generic tools, and classified collections are served. Export or erase the
+  personal collections before going back.
 
 ## [0.5.3] - 2026-12-16
 
@@ -203,7 +293,8 @@ based on merged pull requests; this file mirrors the published releases.
   LLM to use `list_documents` for inventory questions and forbids fabricating
   document names
 
-[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.3...main
+[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.7.0...main
+[0.7.0]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.3...v0.7.0
 [0.5.3]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.0...v0.5.1

@@ -40,6 +40,31 @@ TOOLS_04: dict[str, dict[str, bool]] = {
     "refresh_acl": {},
 }
 STANDARD = {"describe_access", "check_access"}
+# Tools added in 0.7.0 that take text and embed it on the server, and the
+# personal collections.
+TOOLS_TEXT: dict[str, dict[str, bool]] = {
+    "upsert_documents": {"collection": True, "documents": True},
+    "add_personal_document": {
+        "text": False, "file": False, "document_id": False, "title": False, "metadata": False,
+    },
+    "list_personal_documents": {"limit": False, "offset": False},
+    "search_personal_documents": {"query": True, "limit": False},
+    "export_personal_documents": {"limit": False, "offset": False},
+    "delete_personal_document": {"document_id": True},
+    "export_personal_data": {"subject": True, "limit": False, "offset": False},
+    "erase_personal_data": {"subject": True},
+}
+# Read tools added in 0.7.0.
+TOOLS_07: dict[str, dict[str, bool]] = {
+    "read_document": {"collection": True, "source": True, "offset": False, "limit": False},
+    "search_my_collections": {"query": True, "limit": False, "collections": False},
+    "search_collection_by_keyword": {
+        "collection": True, "query": True, "limit": False, "offset": False,
+        "query_filter": False, "with_payload": False,
+    },
+}
+# Added in 0.7.0 (with the data class).
+ADDED_06 = {"set_collection_class"}
 
 
 @pytest.fixture
@@ -54,8 +79,8 @@ def test_declaration_names_every_tool_once() -> None:
     assert data["entry"] == "qdrant.collections"
     assert data["audience"] == "mcp-qdrant"
     names = [op["name"] for op in data["operations"]]
-    assert len(names) == len(set(names)) == 14
-    assert set(names) == set(TOOLS_04) | STANDARD
+    assert len(names) == len(set(names)) == 15 + len(TOOLS_07) + len(TOOLS_TEXT)
+    assert set(names) == set(TOOLS_04) | STANDARD | ADDED_06 | set(TOOLS_07) | set(TOOLS_TEXT)
 
 
 async def test_tools_list_reports_exactly_the_declared_operations(
@@ -83,7 +108,7 @@ async def test_annotations_follow_effect_and_retry(tools: dict[str, Any]) -> Non
 
 
 async def test_tools_of_04_keep_their_parameters(tools: dict[str, Any]) -> None:
-    for name, parameters in TOOLS_04.items():
+    for name, parameters in {**TOOLS_04, **TOOLS_07, **TOOLS_TEXT}.items():
         schema = tools[name]["inputSchema"]
         assert set(schema.get("properties", {})) == set(parameters), name
         required = {p for p, needed in parameters.items() if needed}
@@ -140,6 +165,16 @@ SECRET = "confidential-value"
         ("revoke_access", {"role": "r"}, "arguments: required"),
         ("refresh_acl", {"now": True}, "arguments: additionalProperties"),
         ("describe_access", {"collection": "c"}, "arguments: additionalProperties"),
+        ("read_document", {"collection": "c"}, "arguments: required"),
+        ("search_my_collections", {"query": SECRET, "collections": []},
+         "collections: minItems"),
+        ("search_my_collections", {"query": SECRET, "collections": [""]},
+         "collections.0: minLength"),
+        ("search_collection_by_keyword", {"collection": "c", "query": ""}, "query: minLength"),
+        ("search_collection_by_keyword", {"collection": "c", "query": SECRET, "limit": 0},
+         "limit: minimum"),
+        ("read_document", {"collection": "c", "source": "a", "offset": -1}, "offset: minimum"),
+        ("read_document", {"collection": "c", "source": "a", "limit": 201}, "limit: maximum"),
         ("check_access", {"resources": [], "right": "read"}, "resources: minItems"),
         ("check_access", {"resources": [{"type": "collection", "id": "c"}] * 101,
                           "right": "read"}, "resources: maxItems"),
@@ -249,7 +284,11 @@ async def test_the_tools_of_04_answer(mcp_client: Any, monkeypatch: pytest.Monke
     async with mcp_client([ADMIN_ROLE], collections=["c"]) as (mcp, qdrant):
         monkeypatch.setattr(httpx, "AsyncClient", _Embeddings)
         answers = {name: structured(await mcp.call(name, arguments)) for name, arguments in calls}
-    assert answers["list_collections"] == {"collections": ["c"]}
+    assert answers["list_collections"] == {
+        "collections": ["c"],
+        "data_classes": {"c": "internal"},
+        "route_class": "internal",
+    }
     assert answers["search_collection"]["count"] == 1
     assert answers["search_collection_by_text"]["count"] == 1
     assert answers["list_documents"] == {"documents": [{"source": "a.md", "chunks": 2}], "count": 1}

@@ -32,7 +32,7 @@ async def test_health_needs_no_token() -> None:
 async def test_person_without_grants_is_admitted_and_refused_per_tool(mcp_client: Any) -> None:
     grants = {"finance-team": [CollectionAccess(collection="finance", access="r")]}
     async with mcp_client(roles=["staff"], grants=grants, collections=["finance"]) as (mcp, qdrant):
-        assert structured(await mcp.call("list_collections", {})) == {"collections": []}
+        assert structured(await mcp.call("list_collections", {}))["collections"] == []
         text = error_text(await mcp.call("get_collection_info", {"collection": "finance"}))
         assert text.startswith("forbidden:")
         text = error_text(await mcp.call("list_acl", {}))
@@ -45,7 +45,7 @@ async def test_person_with_a_grant_reads_the_granted_collection(mcp_client: Any)
     async with mcp_client(
         roles=["finance-team"], grants=grants, collections=["finance", "hr"]
     ) as (mcp, qdrant):
-        assert structured(await mcp.call("list_collections", {})) == {"collections": ["finance"]}
+        assert structured(await mcp.call("list_collections", {}))["collections"] == ["finance"]
         info = structured(await mcp.call("get_collection_info", {"collection": "finance"}))
         assert info["points_count"] == 3
         text = error_text(await mcp.call("get_collection_info", {"collection": "hr"}))
