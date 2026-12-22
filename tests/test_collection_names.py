@@ -79,7 +79,7 @@ async def test_every_tool_refuses_a_rewritten_name(mcp_client: Any) -> None:
             result = await mcp.call(
                 "set_collection_class", {"collection": alias, "data_class": "public"}
             )
-            assert result.get("isError") is True, alias
+            assert error_text(result).startswith("invalid_input"), alias
     assert not [name for name, _ in qdrant.calls if name != "get_collections"]
 
 
@@ -114,6 +114,29 @@ async def test_refused_names_and_writes_leave_rows(mcp_client: Any, tmp_path: Pa
         ("upsert_documents", "write", "denied", "forbidden"),
         ("scroll_collection", "read", "denied", "invalid_input"),
         ("upsert_points", "write", "denied", "forbidden"),
+    ]
+
+
+async def test_refused_class_change_and_search_leave_rows(
+    mcp_client: Any, tmp_path: Path
+) -> None:
+    outbox = tmp_path / "outbox.sqlite3"
+    async with mcp_client([ADMIN_ROLE], collections=["c"], settings={
+        "audit_outbox_path": str(outbox),
+    }) as (mcp, qdrant):  # fmt: skip
+        for collection in ("./c", ACL_COLLECTION):
+            await mcp.call(
+                "set_collection_class", {"collection": collection, "data_class": "public"}
+            )
+        await mcp.call("search_my_collections", {"query": "q", "collections": [ACL_COLLECTION]})
+    assert not qdrant.called("set_payload") and not qdrant.called("query_points")
+    rows = _rows(outbox)
+    for row in rows:
+        validate_event(row)
+    assert [(r["operation"], r["result"], r["error_code"]) for r in rows] == [
+        ("set_collection_class", "denied", "invalid_input"),
+        ("set_collection_class", "denied", "forbidden"),
+        ("search_my_collections", "denied", "forbidden"),
     ]
 
 

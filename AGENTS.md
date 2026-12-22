@@ -47,6 +47,7 @@ qdrant-mcp-rbac/
 │   ├── qdrant/
 │   │   ├── client.py       # Per-request JWT-scoped async client factory
 │   │   ├── collections.py  # Async wrappers for Qdrant collection operations
+│   │   ├── names.py        # Collection names that reach Qdrant as written
 │   │   └── meta.py         # Read/write helpers for _collection_meta
 │   ├── kit.lock            # Vendored papaia kit release and its SHA-256
 │   ├── vendor/papaia-kit/  # Its release wheel (path source in pyproject.toml)

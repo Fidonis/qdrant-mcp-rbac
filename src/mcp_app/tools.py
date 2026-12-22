@@ -268,10 +268,6 @@ def register_tools(
         targets = list(dict.fromkeys(collections)) if collections is not None else readable
         if explicit:
             for name in targets:
-                if name in system_collections:
-                    raise ToolError(
-                        f"forbidden: the system collection '{name}' cannot be searched"
-                    )
                 await _require_read(name, operation)
                 if token.has_global_manage and name not in readable:
                     raise ToolError(f"not_found: collection '{name}' does not exist")
@@ -945,7 +941,13 @@ def register_tools(
                 f"forbidden: '{collection}' is a personal collection; its data class "
                 "is set by the server"
             )
+        if not reaches_qdrant_as_written(collection):
+            await _audit("set_collection_class", "write", "denied",
+                         ref=_collection_ref(collection), error_code="invalid_input")  # fmt: skip
+            raise ToolError(_BAD_NAME)
         if collection in system_collections:
+            await _audit("set_collection_class", "write", "denied",
+                         ref=_collection_ref(collection), error_code="forbidden")  # fmt: skip
             raise ToolError(f"the system collection '{collection}' has no data class")
         if collection not in await _existing_collections():
             raise ToolError(f"collection '{collection}' does not exist")
@@ -1112,17 +1114,17 @@ def register_tools(
         return collection_for(sub), sub
 
     async def _readable_collections(token: QdrantToken) -> list[str]:
-        """The collections the caller may read, without the server's own."""
+        """The collections the caller may read, without the server's own and
+        without names that would not reach Qdrant as written."""
         if token.has_global_manage:
-            return sorted(await _existing_collections())
-        return sorted(
-            {
+            names = set(await _existing_collections())
+        else:
+            names = {
                 rule.collection
                 for rule in token.access_rules
                 if access_satisfies(rule.access, "r") and rule.collection != "*"
-            }
-            - system_collections
-        )
+            } - system_collections
+        return sorted(name for name in names if reaches_qdrant_as_written(name))
 
     def _embedding_of(collection: str, meta: dict[str, Any]) -> tuple[str, int | None]:
         """The embedding model and vector size recorded for ``collection``."""

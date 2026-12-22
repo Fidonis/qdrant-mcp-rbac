@@ -644,6 +644,7 @@ src/                       # uv project: the FastMCP server
   qdrant/
     client.py              # AsyncQdrantClient factory (per-request, JWT-scoped)
     collections.py         # Thin async wrappers around Qdrant collection operations
+    names.py               # Collection names that reach Qdrant as written
     meta.py                # Read/write helpers for the _collection_meta system collection
   mcp_app/                 # named `mcp_app` to avoid shadowing the installed `mcp` SDK
     server.py              # FastMCP instance + Starlette app wiring
