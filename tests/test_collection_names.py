@@ -9,8 +9,8 @@ from typing import Any
 import pytest
 from conftest import ACL_COLLECTION, ADMIN_ROLE, META_COLLECTION, error_text, structured
 from papaia_kit.audit import validate_event
-from test_documents_qdrant import pytestmark as needs_qdrant
 from test_documents_qdrant import _world
+from test_documents_qdrant import pytestmark as needs_qdrant
 
 from auth.models import CollectionAccess
 from auth.personal import collection_for
