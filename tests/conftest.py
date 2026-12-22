@@ -28,17 +28,18 @@ ACL_COLLECTION = "_rbac_acl"
 META_COLLECTION = "_collection_meta"
 
 
-def make_settings() -> Settings:
-    return Settings(  # type: ignore[call-arg]
-        _env_file=None,
-        oidc_issuer_url="https://idp.test/realms/papaia",
-        oidc_audience="mcp-qdrant",
-        qdrant_url="http://qdrant:6333",
-        qdrant_jwt_secret="test-secret-for-qdrant-jwt-0123456789",
-        rbac_admin_role=ADMIN_ROLE,
-        rbac_acl_collection=ACL_COLLECTION,
-        embedding_meta_collection=META_COLLECTION,
-    )
+def make_settings(**overrides: Any) -> Settings:
+    values: dict[str, Any] = {
+        "oidc_issuer_url": "https://idp.test/realms/papaia",
+        "oidc_audience": "mcp-qdrant",
+        "qdrant_url": "http://qdrant:6333",
+        "qdrant_jwt_secret": "test-secret-for-qdrant-jwt-0123456789",
+        "rbac_admin_role": ADMIN_ROLE,
+        "rbac_acl_collection": ACL_COLLECTION,
+        "embedding_meta_collection": META_COLLECTION,
+    }
+    values.update(overrides)
+    return Settings(_env_file=None, **values)  # type: ignore[call-arg]
 
 
 class FakeQdrant:
@@ -47,6 +48,8 @@ class FakeQdrant:
     def __init__(self, collections: Iterable[str]) -> None:
         self.collections = list(collections)
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        # The payload of the one point searches and scrolls return.
+        self.payload: dict[str, Any] = {"source": "a.md"}
 
     def _record(self, name: str, **kwargs: Any) -> None:
         self.calls.append((name, kwargs))
@@ -71,12 +74,12 @@ class FakeQdrant:
     async def query_points(self, **kwargs: Any) -> Any:
         self._record("query_points", **kwargs)
         return SimpleNamespace(
-            points=[SimpleNamespace(id=1, score=0.5, payload={"source": "a.md"}, version=0)]
+            points=[SimpleNamespace(id=1, score=0.5, payload=dict(self.payload), version=0)]
         )
 
     async def scroll(self, **kwargs: Any) -> Any:
         self._record("scroll", **kwargs)
-        return [SimpleNamespace(id=1, payload={"source": "a.md"})], None
+        return [SimpleNamespace(id=1, payload=dict(self.payload))], None
 
     async def facet(self, **kwargs: Any) -> Any:
         self._record("facet", **kwargs)
@@ -190,6 +193,8 @@ def mcp_client(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Any]:
 
     ``roles`` are the caller's realm roles, ``grants`` the ACL mapping
     (role -> grants) and ``collections`` the collections Qdrant holds.
+    ``user`` and ``groups`` set the caller's ``preferred_username`` and
+    groups; ``settings`` overrides fields of :func:`make_settings`.
     """
 
     @asynccontextmanager
@@ -197,8 +202,17 @@ def mcp_client(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Any]:
         roles: Iterable[str] = (),
         grants: Grants | None = None,
         collections: Iterable[str] = (),
+        *,
+        user: str | None = None,
+        groups: Iterable[str] = (),
+        settings: dict[str, Any] | None = None,
     ) -> AsyncIterator[tuple[McpClient, FakeQdrant]]:
-        claims = OIDCClaims(sub="sub-test", realm_roles=list(roles))
+        claims = OIDCClaims(
+            sub="sub-test",
+            preferred_username=user,
+            realm_roles=list(roles),
+            groups=list(groups),
+        )
         monkeypatch.setattr(OIDCValidator, "validate", AsyncMock(return_value=claims))
         monkeypatch.setattr(AclResolver, "get_mapping", AsyncMock(return_value=grants or {}))
         monkeypatch.setattr(AclResolver, "ensure_collection", AsyncMock(return_value=None))
@@ -209,7 +223,7 @@ def mcp_client(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Any]:
             yield qdrant
 
         monkeypatch.setattr(mcp_app.tools, "qdrant_client", fake_client)
-        app = create_app(make_settings())
+        app = create_app(make_settings(**(settings or {})))
         transport = httpx.ASGITransport(app=app)
         async with (
             app.router.lifespan_context(app),

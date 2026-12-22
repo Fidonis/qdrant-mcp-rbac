@@ -24,7 +24,8 @@ qdrant-mcp-rbac/
 │   │   ├── oidc.py         # OIDCValidator: JWKS caching, token validation (PyJWT)
 │   │   ├── acl.py          # AclResolver: role→grant mapping with TTL cache
 │   │   ├── jwt_builder.py  # QdrantJWTBuilder: derive scoped Qdrant JWTs
-│   │   └── doc_filter.py   # Document-level policy filter building and merging
+│   │   ├── doc_filter.py   # Document-level policy filter building and merging
+│   │   └── identity.py     # Identity filter: points readable per person and group
 │   ├── mcp_app/
 │   │   ├── server.py       # FastMCP instance; Starlette app assembly
 │   │   ├── tools.py        # MCP tool definitions (data tools + admin tools)
@@ -43,10 +44,13 @@ qdrant-mcp-rbac/
 │   ├── test_access.py      # describe_access / check_access
 │   ├── test_doc_filter.py  # Unit tests for document-level filter building
 │   ├── test_facet.py       # Faceting (document inventory) tests
+│   ├── test_identity.py    # Identity filter: filter, marker, tools
+│   ├── test_identity_qdrant.py # Identity filter against a real Qdrant (skipped without one)
 │   ├── test_jwt_builder.py # Qdrant JWT minting from OIDC claims and ACL grants
 │   ├── test_middleware.py  # Auth middleware: who is admitted, tools without grants
 │   ├── test_oidc_validator.py # OIDC token validation against a fake JWKS
 │   ├── test_operations.py  # Declared operations: tools/list, input checks, the tools answer
+│   ├── test_role_source.py # Role source and groups of the token, global manage grants
 │   └── test_scroll.py      # Scroll-with-filter tests
 ├── demo/
 │   ├── bootstrap/          # uv project: vectorise Markdown files into Qdrant
@@ -103,6 +107,10 @@ When a user holds multiple roles, per-collection grants are merged:
 
 - **Access level**: most-permissive wins (`rw` beats `ro`)
 - **Document policies**: merged with allow-beats-deny semantics (see `auth/doc_filter.py`)
+- **Identity filter**: not merged. It applies on identity collections
+  (`RBAC_IDENTITY_COLLECTIONS`) and wherever one of the caller's grants carries
+  the marker `identity_filter` in its `doc_policy` (`CollectionAccess.identity_required`),
+  on top of the merged policy (see `auth/identity.py`)
 
 ---
 
@@ -187,16 +195,30 @@ uv run pytest -q
 | `tests/test_access.py` | `describe_access` / `check_access`: rights per access level, global manage, no grants, unknown and system collections |
 | `tests/test_doc_filter.py` | Document-level filter building and policy merging |
 | `tests/test_facet.py` | Faceting (document inventory via Qdrant facets) |
+| `tests/test_identity.py` | Identity filter: filter building, denied groups, guarded fields, the marker and what earlier releases make of it, the tools over MCP |
+| `tests/test_identity_qdrant.py` | Identity filter against a real Qdrant: per-caller results of every read tool, indexes, refused writes and filters, stored markers |
 | `tests/test_jwt_builder.py` | Qdrant JWT minting: admin role, ACL grants, multi-grant merging |
 | `tests/test_middleware.py` | Auth middleware: missing token, `/health`, a person without grants |
 | `tests/test_oidc_validator.py` | OIDC validation: signature, expiry, audience, issuer, key rotation, algorithm confusion |
 | `tests/test_operations.py` | Declared operations: `tools/list` against `operations.json`, annotations, unchanged parameters, `invalid_input` refusals, every tool answering |
+| `tests/test_role_source.py` | `OIDC_ROLE_SOURCE`, `OIDC_ROLE_CLIENTS`, the groups claim, `m` grants only for `*` |
 | `tests/test_scroll.py` | Point scrolling with payload filters |
 
 `tests/conftest.py` drives the whole app over MCP (JSON-RPC over HTTP) with the
 OIDC validation, the ACL mapping and Qdrant replaced by fixed answers.
 
-Integration tests that hit Qdrant require `QDRANT_URL` to point at a running instance.
+Integration tests that hit Qdrant require `QDRANT_URL` to point at a running
+instance and `QDRANT_JWT_SECRET` to equal its `service.api_key`; without both
+they are skipped (CI has no Qdrant). Run them before changing the identity
+filter:
+
+```bash
+docker run -d --name qdrant-it -p 127.0.0.1:6333:6333 \
+  -e QDRANT__SERVICE__API_KEY=<secret> -e QDRANT__SERVICE__JWT_RBAC=true \
+  qdrant/qdrant:v1.18.1
+cd src
+QDRANT_URL=http://127.0.0.1:6333 QDRANT_JWT_SECRET=<secret> uv run pytest -q
+```
 
 ---
 
@@ -274,6 +296,13 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
 | `RBAC_ACL_COLLECTION` | Collection holding the role → grant mapping (default: `_rbac_acl`) |
 | `RBAC_ACL_CACHE_TTL` | How long the role → grant mapping is cached, in seconds (default: 60) |
 | `RBAC_SERVICE_TOKEN_TTL` | Lifetime of the server's own service token, in seconds (default: 300) |
+| `OIDC_ROLE_SOURCE` | Roles from `both` (default), `realm` or `client` |
+| `OIDC_ROLE_CLIENTS` | Comma-separated clients whose client roles count (default: all) |
+| `OIDC_GROUPS_CLAIM` | Claim listing the caller's groups (default: `groups`) |
+| `RBAC_IDENTITY_COLLECTIONS` | Collections filtered by identity, names or glob patterns (default: none) |
+| `RBAC_IDENTITY_USER_FIELD` / `RBAC_IDENTITY_USER_CLAIM` | Payload field listing the persons and the claim it is matched against (default: `acl_users`, `preferred_username`) |
+| `RBAC_IDENTITY_GROUP_FIELD` | Payload field listing the groups (default: `acl_groups`) |
+| `RBAC_IDENTITY_GROUP_DENYLIST` | Glob patterns of groups that never count |
 
 ---
 
@@ -283,4 +312,12 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
 - **Keep `_rbac_acl` server-side only.** The Qdrant service API key must never be exposed to MCP clients; only the derived, scoped JWTs reach callers.
 - **JWKS cache TTL** (`OIDC_JWKS_CACHE_TTL`) should be short enough to pick up provider key rotation within an acceptable window. An unknown `kid` triggers one immediate JWKS refresh, so a newly added key is picked up without waiting for the TTL; a key that the provider removes stays accepted until the cache expires, so lower the TTL if revoked keys must stop working sooner.
 - **Signing algorithm comes from the JWK, never from the token header.** Only RS/ES 256/384/512 are accepted; `exp`, `aud` and `iss` are required. Keep these controls in `auth/oidc.py` when changing the validator.
+- **Identity filter is fail-closed.** On an identity collection, no user value
+  and no group means no result, a point without rights fields is visible to
+  nobody, and a grant marked `identity_filter` keeps the filter even when the
+  configuration no longer lists its collection. The marker is what makes
+  releases without the filter skip such a grant; `DocPolicy` must therefore stay
+  `extra="forbid"`, and a stored `doc_policy` without the marker must keep the
+  exact shape earlier releases and other writers of the ACL collection use (no
+  `identity_filter` key).
 - **Copyleft dependencies are not accepted.** The CI license-check workflow rejects runtime dependencies under GPL, LGPL, AGPL, EUPL, and similar licences; a package offering several licences passes when one of them is permissive. See `CONTRIBUTING.md` for the full list.

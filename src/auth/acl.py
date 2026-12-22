@@ -62,11 +62,15 @@ class AclResolver:
         acl_collection: str,
         cache_ttl: int,
         service_token_factory: Callable[[], str],
+        identity_collection: Callable[[str], bool] | None = None,
     ) -> None:
         self._qdrant_url = qdrant_url
         self._acl_collection = acl_collection
         self._cache_ttl = cache_ttl
         self._service_token_factory = service_token_factory
+        # Tells which collections the identity filter is configured for, so a
+        # grant on one of them without the marker can be reported.
+        self._identity_collection = identity_collection
 
         self._mapping: dict[str, list[CollectionAccess]] | None = None
         self._fetched_at: float = 0.0
@@ -164,6 +168,27 @@ class AclResolver:
 
         mapping: dict[str, list[CollectionAccess]] = {}
         for entry in entries:
+            if entry.access == "m" and entry.collection != "*":
+                logger.warning(
+                    "ACL grant role=%s access=m is stored for collection '%s' "
+                    "but grants global manage; store it for '*'",
+                    entry.role,
+                    entry.collection,
+                )
+            if (
+                self._identity_collection is not None
+                and entry.access != "m"
+                and self._identity_collection(entry.collection)
+                and (entry.doc_policy is None or entry.doc_policy.identity_filter is None)
+            ):
+                # Still filtered by identity here; only a rollback to a release
+                # without the identity filter would serve it unfiltered.
+                logger.warning(
+                    "ACL grant role=%s collection=%s lacks the identity marker; "
+                    "run grant_access again so a rollback cannot serve it unfiltered",
+                    entry.role,
+                    entry.collection,
+                )
             mapping.setdefault(entry.role, []).append(
                 CollectionAccess(
                     collection=entry.collection,
