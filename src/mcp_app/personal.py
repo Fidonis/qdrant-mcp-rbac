@@ -449,7 +449,7 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
         return await hooks.audited_read(operation, name, data_class, run)
 
     def _class(meta: dict[str, Any] | None) -> str:
-        return collection_class(meta) if meta else settings.personal_data_class
+        return collection_class(meta, default=settings.personal_data_class)
 
     def _empty_listing() -> dict[str, Any]:
         return {"documents": [], "count": 0, "next_offset": None,

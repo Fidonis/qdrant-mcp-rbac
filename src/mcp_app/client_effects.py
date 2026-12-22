@@ -43,8 +43,10 @@ Effects are written as letters (``r``, ``w``, ``d``, ``m``, ``x``) or names
 a client id that is not a non-empty string or any other shape makes the whole
 file invalid.
 
-Without any of the three settings nothing is limited, as in earlier releases;
-the server logs a warning once at start.
+Without ``RBAC_CLIENT_EFFECTS_FILE``, ``RBAC_CLIENT_EFFECTS`` and
+``RBAC_CLIENT_EFFECTS_STRICT=true`` nothing is limited, as in earlier releases,
+and ``RBAC_UNKNOWN_CLIENT_EFFECTS`` alone changes nothing; the server logs a
+warning at start.
 """
 from __future__ import annotations
 
@@ -254,6 +256,12 @@ def client_effects_from_settings(settings: Settings) -> ClientEffects:
         unknown=parse_letters(settings.rbac_unknown_client_effects),
         strict=settings.rbac_client_effects_strict,
     )
+    if not effects.enabled and "rbac_unknown_client_effects" in settings.model_fields_set:
+        logger.warning(
+            "RBAC_UNKNOWN_CLIENT_EFFECTS has no effect on its own: set "
+            "RBAC_CLIENT_EFFECTS_FILE, RBAC_CLIENT_EFFECTS or "
+            "RBAC_CLIENT_EFFECTS_STRICT=true to limit clients"
+        )
     if not effects.enabled:
         logger.warning(
             "No client effects configured (RBAC_CLIENT_EFFECTS_FILE, "

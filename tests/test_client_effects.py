@@ -185,6 +185,15 @@ def test_nothing_configured_releases_everything(caplog: pytest.LogCaptureFixture
     assert sum("No client effects configured" in r.message for r in caplog.records) == 1
 
 
+def test_unknown_client_effects_alone_is_reported_as_without_effect(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="mcp_app.client_effects"):
+        effects = client_effects_from_settings(make_settings(rbac_unknown_client_effects=""))
+    assert not effects.enabled
+    assert sum("has no effect on its own" in r.message for r in caplog.records) == 1
+
+
 def test_configured_entry_wins_over_the_file(tmp_path: Path) -> None:
     path = tmp_path / "client-effects.json"
     _write(path, {"librechat": ["r"], "flow-engine": ["r", "w"]})

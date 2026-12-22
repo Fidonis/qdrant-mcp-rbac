@@ -404,6 +404,12 @@ collection named after the token subject: `personal-<SHA-256 of sub, hex>`.
   `check_access` leave them out. Names of this shape (`personal-` and 64
   lowercase hex digits) are reserved; other names starting with `personal-`
   are ordinary collections.
+- **Rollback.** Releases before 0.7.0 know nothing of personal collections,
+  data classes or client effects: after a rollback global manage lists and reads
+  personal collections with the generic tools, and classified collections are
+  served whatever the route class. Export or erase the personal collections
+  (`export_personal_data`, `erase_personal_data`) before going back, and take
+  classified collections out of reach.
 - **Documents.** A text (a note, or a file converted to text by the client or
   by this server, see *Files* below) is cut into pieces of at most `PERSONAL_CHUNK_SIZE` characters (default 2000) at
   paragraph, line or word breaks, overlapping by about
@@ -581,11 +587,13 @@ of the papaia kit) per
   `read_document`, the personal reads, and one row per collection searched by
   `search_my_collections`), with the number of hits in `detail.count`, and per
   such read refused for its grant or its data class (`denied`,
-  `error_code: forbidden` / `class_exceeded`);
+  `error_code: forbidden` / `class_exceeded`, `invalid_input` for a name that
+  is no collection name);
 - `grant_access`, `revoke_access` and `set_collection_class`, including their
   refusals without global manage;
-- refusal of any other tool for the caller's grants (`denied`,
-  `error_code: forbidden`): `get_collection_info`, `upsert_points`,
+- refusal of any other tool for the caller's grants, for a write to a system or
+  identity collection, or for the name (`denied`, `error_code: forbidden` /
+  `invalid_input`): `get_collection_info`, `upsert_points`,
   `delete_points`, `upsert_documents`, `list_acl`, `refresh_acl` and the
   personal tools of another subject. No tool refuses a call without a row.
 
@@ -755,7 +763,7 @@ Important variables:
 | `RBAC_IDENTITY_GROUP_DENYLIST` | Glob patterns of groups that never count (default: none) |
 | `RBAC_CLIENT_EFFECTS_FILE` | JSON file with the effects released per calling client, re-read when it changes (default: none) |
 | `RBAC_CLIENT_EFFECTS` | Clients configured with the server, `client=letters`, comma-separated, e.g. `librechat=rwd,admin-ui=rwdm` (default: none) |
-| `RBAC_UNKNOWN_CLIENT_EFFECTS` | Letters released for a client named nowhere and for a token without `azp` (default `r`) |
+| `RBAC_UNKNOWN_CLIENT_EFFECTS` | Letters released for a client named nowhere and for a token without `azp` (default `r`); it takes effect only with one of the other client effect settings |
 | `RBAC_CLIENT_EFFECTS_STRICT` | `true`: a client named nowhere gets no effect (default `false`) |
 | `PERSONAL_EMBEDDING_MODEL` | Embedding model of new personal collections (default: none, no personal collection is created) |
 | `PERSONAL_DATA_CLASS` | Data class recorded for a new personal collection (default `personal`) |
@@ -958,9 +966,17 @@ fields `page_start` and `page_end` (counted from 1, both inclusive), the hits of
 and the chunks of `read_document` carry them on the top level of the hit as well,
 also when the payload is not requested.
 
-`upsert_points` and `delete_points` refuse to operate on system collections
-(`_rbac_acl`, `_collection_meta`) — use the admin tools or bootstrap instead — and,
-without global manage, on [identity collections](#identity-filter-per-person-and-group).
+The data tools refuse the system collections (`_rbac_acl`, `_collection_meta`)
+for every caller, global manage included, reads and writes alike — use the admin
+tools or bootstrap instead. `upsert_points` and `delete_points` are refused
+without global manage on [identity collections](#identity-filter-per-person-and-group).
+
+**Collection names.** A name has to reach Qdrant as written. The tools that take
+a collection, and `grant_access`, refuse a name that the URL of the request would
+change (`invalid_input: collection: not a collection name`): one holding `/`,
+`?`, `#`, a control character or a `%` followed by two hex digits, and the names
+`.` and `..`. Spaces, non-ASCII letters and a `%` that starts no escape stay
+usable. `revoke_access` takes any name, so a grant stored before can be removed.
 
 `upsert_documents(collection, documents)` writes documents given as text, for
 writers without an embedding model of their own. Each document
@@ -1070,8 +1086,10 @@ Where a client's effects come from, first match wins:
    (default `r`, read only), or nothing at all with
    `RBAC_CLIENT_EFFECTS_STRICT=true`.
 
-Without any of these settings nothing is limited, as in earlier releases, and
-the server logs a warning at start. Setting only `RBAC_CLIENT_EFFECTS_STRICT=true`
+Without `RBAC_CLIENT_EFFECTS`, `RBAC_CLIENT_EFFECTS_FILE` and
+`RBAC_CLIENT_EFFECTS_STRICT=true` nothing is limited, as in earlier releases,
+and the server logs a warning at start. `RBAC_UNKNOWN_CLIENT_EFFECTS` set
+without one of them changes nothing; the log says so. Setting only `RBAC_CLIENT_EFFECTS_STRICT=true`
 refuses every client that `RBAC_CLIENT_EFFECTS` does not name.
 
 **The file.** UTF-8 JSON, at most 1 MiB, in one of two shapes:

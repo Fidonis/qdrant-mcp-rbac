@@ -48,10 +48,15 @@ def class_ids() -> tuple[str, ...]:
     return data_classes.ids()
 
 
-def collection_class(meta: Mapping[str, Any] | None) -> str:
-    """The class of a collection from its metadata entry (``None``: no entry)."""
+def collection_class(
+    meta: Mapping[str, Any] | None, *, default: str = DEFAULT_COLLECTION_CLASS
+) -> str:
+    """The class of a collection from its metadata entry (``None``: no entry).
+
+    ``default`` is the class of a collection whose entry names none.
+    """
     if meta is None or META_FIELD not in meta or meta[META_FIELD] is None:
-        return DEFAULT_COLLECTION_CLASS
+        return default
     try:
         return data_classes.parse(meta[META_FIELD]).id
     except UnknownDataClassError:

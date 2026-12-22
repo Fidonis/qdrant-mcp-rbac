@@ -88,6 +88,13 @@ configured, except the fence around returned text (on by default).
   `get_collection_info` adds `data_class`. `describe_access` is unchanged.
 - Payloads returned by the searches and `scroll_collection` are fenced by
   default, so their `text` fields carry the marker lines.
+- The data tools refuse the system collections (ACL grants, metadata) for reads
+  as well, global manage included; `list_acl` shows the grants.
+- Every tool that takes a collection, and `grant_access`, refuse a name the URL
+  of the Qdrant request would change (`/`, `?`, `#`, control characters, `%` with
+  two hex digits, `.` and `..`). Such a name reached another collection than the
+  one checked.
+- A write refused on a system or identity collection leaves an audit row.
 - The demo bootstrap merges the metadata entry instead of replacing it, so a
   re-run keeps the data class.
 - The license workflow is read-only and no longer pushes a refreshed
@@ -100,6 +107,10 @@ configured, except the fence around returned text (on by default).
 ### Notes
 - After a rollback to 0.5.x, group and person grants are skipped, not read as
   role names.
+- A rollback to 0.5.x drops the protection of personal collections, data classes
+  and client effects: global manage can list and read personal collections with
+  the generic tools, and classified collections are served. Export or erase the
+  personal collections before going back.
 
 ## [0.5.3] - 2026-12-16
 

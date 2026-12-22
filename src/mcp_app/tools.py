@@ -31,6 +31,7 @@ from qdrant_client.models import FieldCondition, Filter, MatchValue, PointStruct
 from auth.acl import ACL_SCROLL_PAGE_SIZE, AclResolver, acl_point_id, make_acl_point
 from auth.data_class import (
     CLASS_EXCEEDED,
+    DEFAULT_COLLECTION_CLASS,
     EMBEDDING_CLASS_HEADER,
     ROUTE_CLASS_HEADER,
     collection_class,
@@ -54,6 +55,7 @@ from config import Settings, split_list
 from qdrant import collections as qcoll
 from qdrant import meta as qmeta
 from qdrant.client import qdrant_client
+from qdrant.names import reaches_qdrant_as_written
 
 from . import access, audit_ref, personal, retrieval
 from . import documents as docs
@@ -72,6 +74,7 @@ _EMBEDDING_HTTP_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
 _CORRELATION_HEADER = "x-papaia-correlation-id"
 # How long it is remembered whether a collection has the sparse vector.
 _HYBRID_TTL_SECONDS = 60.0
+_BAD_NAME = "invalid_input: collection: not a collection name"
 # Tools that return stored text and therefore hand it over fenced.
 FENCED_TOOLS = frozenset(
     {
@@ -635,11 +638,7 @@ def register_tools(
 
         Each point must contain ``id``, ``vector``, and optionally ``payload``.
         """
-        if collection in system_collections:
-            raise ToolError(
-                f"the system collection '{collection}' must not be modified "
-                "through this tool"
-            )
+        await _refuse_system_write(collection, "upsert_points", "write")
         try:
             structs = [PointStruct(**p) for p in points]
         except (ValidationError, TypeError) as exc:
@@ -649,7 +648,7 @@ def register_tools(
                 "optionally 'payload'"
             ) from None
         token = await _require_write(collection, "upsert_points")
-        _refuse_identity_write(token, collection)
+        await _refuse_identity_write(token, collection, "upsert_points")
         async with qdrant_client(qdrant_url, token.token) as client:
             return await qcoll.upsert(client, collection=collection, points=structs)
 
@@ -658,13 +657,9 @@ def register_tools(
         point_ids: list[str | int],
     ) -> dict[str, Any]:
         """Delete points by id. Requires read-write access."""
-        if collection in system_collections:
-            raise ToolError(
-                f"the system collection '{collection}' must not be modified "
-                "through this tool"
-            )
+        await _refuse_system_write(collection, "delete_points", "delete")
         token = await _require_write(collection, "delete_points", "delete")
-        _refuse_identity_write(token, collection)
+        await _refuse_identity_write(token, collection, "delete_points", "delete")
         async with qdrant_client(qdrant_url, token.token) as client:
             return await qcoll.delete(
                 client, collection=collection, point_ids=point_ids
@@ -684,13 +679,9 @@ def register_tools(
         manage, and on an identity collection only global manage writes.
         """
         operation = "upsert_documents"
-        if collection in system_collections:
-            raise ToolError(
-                f"the system collection '{collection}' must not be modified "
-                "through this tool"
-            )
+        await _refuse_system_write(collection, operation, "write")
         token = await _require_write(collection, operation)
-        _refuse_identity_write(token, collection)
+        await _refuse_identity_write(token, collection, operation)
         structs_input = _document_points(token, collection, documents)
         meta = await _fetch_collection_meta(collection)
         model_name = meta.get("embedding_model")
@@ -835,6 +826,10 @@ def register_tools(
                 f"invalid_input: collection: '{collection}' is a personal collection; "
                 "no grant can name it"
             )
+        if not reaches_qdrant_as_written(collection):
+            await _audit("grant_access", "write", "denied", ref=_grant_ref(role, collection),
+                         error_code="invalid_input")  # fmt: skip
+            raise ToolError(_BAD_NAME)
         problem = holder_error(role)
         if problem is not None:
             raise ToolError(f"invalid_input: role: {problem}")
@@ -1024,10 +1019,19 @@ def register_tools(
         """``rw`` on ``collection``; a refusal leaves an audit row."""
         try:
             return _require_access(collection, "rw")
-        except ToolError:
+        except ToolError as exc:
             await _audit(operation, effect, "denied", ref=_collection_ref(collection),
-                         error_code="forbidden")  # fmt: skip
+                         error_code=_refusal_code(exc))  # fmt: skip
             raise
+
+    async def _refuse_system_write(collection: str, operation: str, effect: Effect) -> None:
+        if collection not in system_collections:
+            return
+        await _audit(operation, effect, "denied", ref=_collection_ref(collection),
+                     error_code="forbidden")  # fmt: skip
+        raise ToolError(
+            f"the system collection '{collection}' must not be modified through this tool"
+        )
 
     def _document_points(
         token: QdrantToken, collection: str, documents: list[dict[str, Any]]
@@ -1256,13 +1260,23 @@ def register_tools(
         )
 
     async def _require_read(collection: str, operation: str) -> QdrantToken:
-        """``_require_access(collection, "r")`` that leaves a row when it refuses."""
+        """``_require_access(collection, "r")`` that leaves a row when it refuses.
+
+        The server's own collections are refused to everyone: their content is
+        reached through the admin tools only.
+        """
         try:
-            return _require_access(collection, "r")
-        except ToolError:
+            token = _require_access(collection, "r")
+            if collection in system_collections:
+                raise ToolError(
+                    f"forbidden: the system collection '{collection}' cannot be read "
+                    "through this tool"
+                )
+        except ToolError as exc:
             await _audit(operation, "read", "denied", ref=_collection_ref(collection),
-                         error_code="forbidden")  # fmt: skip
+                         error_code=_refusal_code(exc))  # fmt: skip
             raise
+        return token
 
     def _collection_ref(collection: str) -> dict[str, str] | None:
         """The audit object of a collection, its name encoded reversibly."""
@@ -1338,7 +1352,12 @@ def register_tools(
 
     async def _guard_class(collection: str, operation: str) -> str:
         """The class of ``collection``; refused when above the route class."""
-        data_class = collection_class(await _read_meta(collection))
+        data_class = collection_class(
+            await _read_meta(collection),
+            # A personal collection without an entry or a class keeps its own.
+            default=settings.personal_data_class if is_personal(collection)
+            else DEFAULT_COLLECTION_CLASS,
+        )  # fmt: skip
         route = _route_class()
         if exceeds(data_class, route):
             claims = _require_claims()
@@ -1460,8 +1479,12 @@ def register_tools(
             {**point, "payload": identity.redact(point.get("payload"))} for point in results
         ]
 
-    def _refuse_identity_write(token: QdrantToken, collection: str) -> None:
+    async def _refuse_identity_write(
+        token: QdrantToken, collection: str, operation: str, effect: Effect = "write"
+    ) -> None:
         if _identity_applies(token, collection):
+            await _audit(operation, effect, "denied", ref=_collection_ref(collection),
+                         error_code="forbidden")  # fmt: skip
             raise ToolError(
                 f"forbidden: points of collection '{collection}' carry the rights "
                 "of their documents and are written by the ingest only; global "
@@ -1619,6 +1642,11 @@ def _caller() -> tuple[str, str | None]:
     return claims.sub, claims.azp
 
 
+def _refusal_code(exc: ToolError) -> str:
+    """The error code of the audit row of a refused call."""
+    return "invalid_input" if str(exc).startswith("invalid_input") else "forbidden"
+
+
 def _require_qdrant_token() -> QdrantToken:
     """Fetch the per-request Qdrant token put in place by the auth middleware."""
     request = get_http_request()
@@ -1639,6 +1667,12 @@ def _require_claims() -> OIDCClaims:
 
 def _require_access(collection: str, required: QdrantAccessLevel) -> QdrantToken:
     token = _require_qdrant_token()
+    if not reaches_qdrant_as_written(collection):
+        # Before every comparison of names: Qdrant would be asked for another
+        # collection than the one checked (qdrant/names.py).
+        claims = _require_claims()
+        logger.warning("ACL.deny_name sub=%s required=%s", claims.sub, required)
+        raise ToolError(_BAD_NAME)
     if is_personal(collection):
         # Before the global manage shortcut: no grant and no admin role opens
         # a personal collection (auth/personal.py).
