@@ -133,6 +133,13 @@ class QdrantJWTBuilder:
                     collection=collection,
                     access=best.access,
                     doc_policy=merged_policy,
+                    # Mandatory layer: one marked grant is enough, and the
+                    # most-permissive policy merge cannot drop it.
+                    identity_required=any(
+                        g.identity_required
+                        or (g.doc_policy is not None and g.doc_policy.identity_filter is not None)
+                        for g in grants
+                    ),
                 )
             )
         return rules, False
