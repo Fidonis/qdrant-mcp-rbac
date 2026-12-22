@@ -21,6 +21,7 @@ every query, scroll, count and delete carries the filter ``owner_sub == sub``.
 """
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
@@ -51,9 +52,16 @@ from qdrant import meta as qmeta
 
 from . import documents as docs
 from . import extract
+from .fence import Fence
 
 # Points of one document read at a time for an export.
 _PAGE = 256
+# Points written per request, which keeps a long document within the request
+# size Qdrant accepts.
+_UPSERT_BATCH = 64
+# Largest ``metadata`` of a document in bytes of its JSON form. It is stored
+# with every piece, so it multiplies with the length of the document.
+MAX_METADATA_BYTES = 16 * 1024
 _POINT_NAMESPACE = uuid.UUID("3c1f2b9e-7a54-4d0e-9b8a-5e6f1d2c4a70")
 # Payload fields of the first piece that describe a document in a listing.
 _LISTED = ["document_id", "title", "metadata", "chunk_count", "added_at"]
@@ -171,6 +179,12 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
         operation = "add_personal_document"
         if (text is None) == (file is None):
             raise ToolError("invalid_input: text: give either text or file")
+        if metadata is not None:
+            encoded = json.dumps(metadata, ensure_ascii=False).encode("utf-8", "surrogatepass")
+            if len(encoded) > MAX_METADATA_BYTES:
+                raise ToolError(
+                    f"invalid_input: metadata: at most {MAX_METADATA_BYTES} bytes as JSON"
+                )
         sub = _owner()
         name = collection_for(sub)
         if file is not None:
@@ -237,7 +251,14 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
         async with hooks.service_client() as client:
             if meta is None:
                 await _create(client, name, size=size, model=model, data_class=data_class)
-            await client.upsert(collection_name=name, points=points, wait=True)
+            # A later batch that fails leaves an earlier version partly
+            # replaced; writing the document again completes it.
+            for start in range(0, len(points), _UPSERT_BATCH):
+                await client.upsert(
+                    collection_name=name,
+                    points=points[start : start + _UPSERT_BATCH],
+                    wait=True,
+                )
             # Pieces of an earlier, longer version of the same document.
             await client.delete(
                 collection_name=name,
@@ -271,6 +292,13 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
         async def run() -> tuple[dict[str, Any], int]:
             async with hooks.service_client() as client:
                 listed, next_offset = await _first_pieces(client, name, sub, limit, offset)
+            if settings.rbac_fence_results:
+                # Cleaned like stored values elsewhere; the id stays as written,
+                # so it can be passed back.
+                fence = Fence(())
+                for entry in listed:
+                    entry["title"] = fence.value(entry["title"])
+                    entry["metadata"] = fence.value(entry["metadata"])
             answer = {"documents": listed, "count": len(listed), "next_offset": next_offset,
                       "data_class": data_class}  # fmt: skip
             return answer, len(listed)

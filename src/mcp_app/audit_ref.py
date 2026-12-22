@@ -12,7 +12,9 @@ id. Each part is therefore encoded on its own:
   (two upper-case hex digits);
 * a part whose encoding would not start with a letter or digit gets the prefix
   ``0+.``, which no encoding contains otherwise (``+`` is always followed by two
-  hex digits).
+  hex digits);
+* where the result would look like a token value to the row schema (``sk-...``,
+  ``AKIA...``), the first character of that place is written as ``+HH`` too.
 
 ``/`` then only ever separates holder and collection, so :func:`decode_grant`
 gives back both exactly. A grant whose id would be longer than the schema allows
@@ -27,12 +29,24 @@ OBJECT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,255}")
 
 _KEPT = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:@-")
 _LEAD = "0+."
+# The first character of a part the row schema would take for a token value
+# (audit.v1.schema.json, ``token_free``) and reject with the whole row. Names
+# such as ``sk-finance-documents-2025`` are ordinary collection names.
+_TOKEN_START = re.compile(
+    r"(?<![A-Za-z0-9])(?:s(?=k-[A-Za-z0-9_-]{20})"
+    r"|g(?=h[opusr]_[A-Za-z0-9]{20}|ithub_pat_[A-Za-z0-9_]{20}|lpat-[A-Za-z0-9_-]{20})"
+    r"|x(?=ox[abeprs]-[A-Za-z0-9-]{10})"
+    r"|A(?=KIA[0-9A-Z]{16}))"
+    r"|e(?=yJ[A-Za-z0-9_-]{0,256}\.)"
+    r"|(?<=-----)B(?=EGIN)"
+)
 _ESCAPE = re.compile(r"\+([0-9A-F]{2})")
 
 
 def encode(value: str) -> str:
     """One part (holder or collection) in the characters an object id admits."""
     out = "".join(chr(b) if b in _KEPT else f"+{b:02X}" for b in value.encode("utf-8"))
+    out = _TOKEN_START.sub(lambda match: f"+{ord(match.group()):02X}", out)
     if not out[:1].isascii() or not out[:1].isalnum():
         out = _LEAD + out
     return out

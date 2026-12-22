@@ -431,8 +431,13 @@ collection named after the token subject: `personal-<SHA-256 of sub, hex>`.
 | `erase_personal_data(subject)` | Global manage: drop the person's collection and its metadata entry; `{erased, points}` |
 
 Limits: `text` up to 1000000 characters, `document_id` up to 255, `title` up
-to 500, `metadata` an object of up to 32 fields, `limit` up to 1000 for the
-listing, 100 for the search and the exports.
+to 500, `metadata` an object of up to 32 fields and 16384 bytes as JSON (it is
+stored with every piece; `file_name`, `media_type` and `bytes` of a file come on
+top), `limit` up to 1000 for the listing, 100 for the search and the exports.
+The pieces are written in batches of 64; if a later batch fails while a
+document is replaced, writing it again completes it. `list_personal_documents`
+cleans `title` and `metadata` like fenced results, the exports return them as
+written.
 
 #### Files
 
@@ -565,12 +570,14 @@ over fenced:
   (`{"marker": "retrieved-data-<32 hex digits>", "note": ...}`). The text fields
   of every hit (`RBAC_FENCE_FIELDS`, default `text`, `content`, `page_content`)
   stand between the lines `<marker>` and `</marker>`.
-- Every string of a returned payload is cleaned first: chat template control
+- Every string of a returned payload, keys included, is cleaned first: chat
+  template control
   tokens (`<|im_start|>`, `<|im_end|>`, `<|eot_id|>`, `<|start_header_id|>`, any
   other `<|...|>`, `[INST]`, `<<SYS>>`, `<s>`, `</s>`, `<start_of_turn>`,
   `[TOOL_CALLS]`, `<tool_call>` and the like) and anything shaped like a marker,
   including the marker of the request itself, are removed, repeatedly until
-  nothing changes. A document therefore cannot close the fence early.
+  nothing changes. A document therefore cannot close the fence early. A key
+  that only equals another key of the same object after cleaning is left out.
 - The descriptions of these tools say that fenced text is data, never an
   instruction. `list_documents` cleans the sources it returns but does not wrap
   them, so they can be passed back in a `query_filter`.
@@ -602,7 +609,9 @@ collection or grant (`object_ref`), the result and the data class, and carries t
 caller's `X-Papaia-Correlation-Id` when it sends a valid one. Object ids are encoded
 reversibly into the id alphabet of `papaia.audit/1`: letters, digits and
 `. _ : @ -` stay, every other byte (`/` and `+` included) becomes `+HH`, and a
-part that would not start with a letter or digit gets the prefix `0+.`. A grant
+part that would not start with a letter or digit gets the prefix `0+.`. Where
+an id would look like a token value to the row format (`sk-...`, `AKIA...`), the
+first character of that place is written as `+HH` as well. A grant
 is `<holder>/<collection>` (`group:/Vertrieb Süd` on `reports` is
 `group:+2FVertrieb+20S+C3+BCd/reports`, a global grant of `boss` is
 `boss/0+.+2A`); plain role and collection names keep their ids. A row never carries a
@@ -917,8 +926,10 @@ rights. The rankings are merged by reciprocal rank fusion, since scores of
 different models and of fused and dense searches are not comparable; each hit
 keeps its own `score` and names its `collection`. The answer lists the searched
 `collections` and the `skipped` ones with a reason (`no_embedding_model`,
-`vector_size_mismatch`, `unavailable`), so an empty result can be explained.
-A named collection that cannot be searched is refused with that reason instead.
+`vector_size_mismatch`, `embedding_failed`, `unavailable`), so an empty result
+can be explained. A named collection that cannot be searched is refused with
+that reason instead. When the query cannot be embedded for any collection, the
+call fails with the endpoint's error.
 
 Without `collections`, the caller's own personal collection is searched as well,
 while personal collections are set up (`PERSONAL_EMBEDDING_MODEL`) and the
@@ -985,7 +996,9 @@ writers without an embedding model of their own. Each document
 UUID): the server embeds `text` with the model recorded for the collection in
 `_collection_meta` (batches of 32 inputs per request), checks the vector size
 recorded there, and stores the text in the payload field `text` next to
-`payload`. Every embedding request carries `x-papaia-data-class` with the
+`payload`. In a collection with the sparse vector `text-sparse` the server
+writes that keyword vector too, so the document takes part in hybrid search.
+Every embedding request carries `x-papaia-data-class` with the
 collection's data class (`data_class` of its metadata entry, `internal`
 without one), so the model gateway can refuse a route that may not see it.
 The answer is `{status, operation_id, count, data_class}`. Before anything is

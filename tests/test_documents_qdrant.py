@@ -21,9 +21,12 @@ from conftest import ADMIN_ROLE, McpClient, error_text, make_settings, structure
 from fakes.embeddings import Embeddings
 from qdrant_client.models import (
     Distance,
+    Document,
     FieldCondition,
     Filter,
     MatchValue,
+    Modifier,
+    SparseVectorParams,
     VectorParams,
 )
 
@@ -31,6 +34,8 @@ from auth.jwt_builder import mint_service_token
 from auth.models import OIDCClaims
 from auth.oidc import OIDCValidator
 from auth.personal import collection_for
+from mcp_app.personal import MAX_METADATA_BYTES
+from mcp_app.retrieval import SPARSE_MODEL, SPARSE_VECTOR
 from mcp_app.server import create_app
 from qdrant import meta as qmeta
 from qdrant.client import qdrant_client
@@ -312,3 +317,49 @@ async def test_personal_reads_are_fenced_and_need_their_class(
     marker = found["fence"]["marker"]
     assert found["results"][0]["payload"]["text"] == f"<{marker}>\nepsilon note\n</{marker}>"
     assert error_text(reclassed).startswith("forbidden: '" + collection_for(carol))
+
+
+async def test_documents_of_a_hybrid_collection_get_the_keyword_vector(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _world(monkeypatch) as world:
+        mcp = world["mcp"]
+        hybrid = f"{world['collection']}-hybrid"
+        world["cleanup"].add(hybrid)
+        async with qdrant_client(QDRANT_URL, mint_service_token(SECRET, 60)) as client:
+            await client.create_collection(
+                collection_name=hybrid,
+                vectors_config=VectorParams(size=SIZE, distance=Distance.COSINE),
+                sparse_vectors_config={SPARSE_VECTOR: SparseVectorParams(modifier=Modifier.IDF)},
+            )
+            await client.upsert(collection_name=world["meta"], wait=True, points=[
+                qmeta.make_meta_point(hybrid, embedding_model="test-embed",
+                                      vector_dimension=SIZE)])
+        # Written and written again: neither loses the keyword vector.
+        for text in ("alpha first version", "beta AB4711X replaced"):
+            structured(await mcp.call("upsert_documents", {
+                "collection": hybrid, "documents": [{"id": 1, "text": text}]}))
+        async with qdrant_client(QDRANT_URL, mint_service_token(SECRET, 60)) as client:
+            found = await client.query_points(
+                collection_name=hybrid, using=SPARSE_VECTOR, limit=5,
+                query=Document(text="AB4711X", model=SPARSE_MODEL))
+    assert [point.id for point in found.points] == [1]
+
+
+async def test_a_long_personal_document_is_written_in_batches_and_metadata_is_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _world(monkeypatch, **PERSONAL) as world:
+        mcp, caller = world["mcp"], world["caller"]
+        carol = f"carol-{world['collection'][-8:]}"
+        world["cleanup"].add(collection_for(carol))
+        caller.be(carol, [])
+        refused = await mcp.call("add_personal_document", {
+            "text": "alpha", "metadata": {"k": "x" * MAX_METADATA_BYTES}})
+        long = "alpha beta gamma " * 1500
+        for text in (long, "delta " * 40):
+            added = structured(await mcp.call("add_personal_document", {
+                "text": text, "document_id": "long", "metadata": {"k": "v" * 1000}}))
+            kept = await _count(world, collection_for(carol), document_id="long")
+            assert kept == added["chunks"]
+    assert error_text(refused).startswith("invalid_input: metadata")

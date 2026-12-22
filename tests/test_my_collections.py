@@ -4,6 +4,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from conftest import ADMIN_ROLE, FakeQdrant, error_text, structured
 from fakes.endpoints import Endpoints
@@ -289,3 +290,41 @@ async def test_a_route_class_below_personal_skips_the_personal_collection(
     assert {c["collection_name"] for c in qdrant.called("query_points")} == {"a"}
     # The query was never sent with the personal class.
     assert [h[CLASS_HEADER] for h, _ in endpoints.called("/embeddings")] == ["internal"]
+
+
+def _without_model(endpoints: Endpoints, monkeypatch: pytest.MonkeyPatch, *gone: str) -> None:
+    """The embeddings endpoint no longer serves the models ``gone``."""
+    answer = endpoints.answer
+
+    def failing(url: str, headers: dict[str, str], body: dict[str, Any]) -> httpx.Response:
+        if url.endswith("/embeddings") and body["model"] in gone:
+            return httpx.Response(404, request=httpx.Request("POST", url))
+        return answer(url, headers, body)
+
+    monkeypatch.setattr(endpoints, "answer", failing)
+
+
+async def test_a_model_that_cannot_embed_only_skips_its_collections(
+    mcp_client: Any, endpoints: Endpoints, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with mcp_client(["team"], _grants("a", "c"), ["a", "c"]) as (mcp, qdrant):
+        _world(qdrant)
+        _without_model(endpoints, monkeypatch, "embed-2")
+        endpoints.install()
+        answer = structured(await mcp.call("search_my_collections", {"query": "q"}))
+        named = await mcp.call("search_my_collections", {"query": "q", "collections": ["c"]})
+    assert answer["collections"] == ["a"]
+    assert answer["skipped"] == [{"collection": "c", "reason": "embedding_failed"}]
+    assert {hit["collection"] for hit in answer["results"]} == {"a"}
+    assert error_text(named).startswith("embedding endpoint returned status 404")
+
+
+async def test_no_model_that_can_embed_is_an_error(
+    mcp_client: Any, endpoints: Endpoints, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with mcp_client(["team"], _grants("a", "c"), ["a", "c"]) as (mcp, qdrant):
+        _world(qdrant)
+        _without_model(endpoints, monkeypatch, "embed-1", "embed-2")
+        endpoints.install()
+        result = await mcp.call("search_my_collections", {"query": "q"})
+    assert error_text(result).startswith("embedding endpoint returned status 404")

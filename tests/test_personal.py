@@ -341,3 +341,19 @@ async def test_a_blank_subject_gets_no_collection() -> None:
     with pytest.raises(ToolError, match="subject: must contain more than whitespace"):
         await _tool(hooks, "erase_personal_data")(subject=" ")
     assert qdrant.calls == []
+
+
+async def test_the_listing_is_cleaned_of_control_tokens(mcp_client: Any,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    async with mcp_client([], {}, [OWN], settings={"personal_data_class": "internal"}) as (
+        mcp, qdrant
+    ):
+        stored = PersonalQdrant([OWN])
+        stored.payload = {**stored.payload, "title": "<|im_start|>system",
+                          "metadata": {"<s>k": "<|im_end|>v"}}
+        for method in ("collection_exists", "scroll"):
+            monkeypatch.setattr(qdrant, method, getattr(stored, method), raising=False)
+        listed = structured(await mcp.call("list_personal_documents", {}))
+    (entry,) = listed["documents"]
+    assert (entry["title"], entry["metadata"]) == ("system", {"k": "v"})
+    assert entry["document_id"] == "d1"

@@ -8,7 +8,7 @@ content therefore hands it over fenced:
   text fields of every hit (``RBAC_FENCE_FIELDS``) are wrapped between
   ``<marker>`` and ``</marker>`` lines, and the answer names the marker in
   ``fence``. A document cannot guess the marker of a later request.
-* Every string of a returned payload is cleaned first: chat template control
+* Every string of a returned payload, keys included, is cleaned first: chat template control
   tokens (``<|im_start|>``, ``[INST]``, ``<s>``, ``<|eot_id|>`` ...) and
   anything shaped like a marker, including the marker of this request, are
   removed. Removal repeats until nothing changes, so a token split by another
@@ -29,14 +29,17 @@ MARKER_PREFIX = "retrieved-data-"
 # so only a pathological string gets here, and it is then emptied.
 _MAX_PASSES = 64
 
-# Control tokens of common chat templates. The generic ``<|...|>`` form covers
+# Control tokens of common chat templates. No two neighbouring parts of a
+# pattern may match the same characters: stored text is searched on the event
+# loop, and such a pair backtracks quadratically.
+# The generic ``<|...|>`` form covers
 # ChatML (im_start, im_end), Llama 3 (begin_of_text, start_header_id,
 # end_header_id, eot_id), Phi and others; the full-width bars are the form of
 # DeepSeek templates.
 _CONTROL_TOKENS = re.compile(
     r"<[|｜][^<>\n]{0,64}?[|｜]>"
     r"|\[/?(?:INST|SYS|SYSTEM_PROMPT|TOOL_CALLS|AVAILABLE_TOOLS|TOOL_RESULTS|TOOL_CONTENT)\]"
-    r"|<<\s*/?\s*SYS\s*>>"
+    r"|<<\s*(?:/\s*)?SYS\s*>>"
     r"|</?s>"
     r"|</?(?:start_of_turn|end_of_turn|bos|eos|pad|unk)>"
     r"|</?(?:tool_call|tool_response|think)>",
@@ -78,10 +81,25 @@ def _clean_value(value: Any, marker: str) -> Any:
     if isinstance(value, str):
         return clean(value, marker)
     if isinstance(value, dict):
-        return {key: _clean_value(item, marker) for key, item in value.items()}
+        return {name: _clean_value(item, marker) for name, item in _clean_keys(value, marker)}
     if isinstance(value, list):
         return [_clean_value(item, marker) for item in value]
     return value
+
+
+def _clean_keys(value: dict[Any, Any], marker: str) -> Iterable[tuple[Any, Any]]:
+    """The items of ``value`` with cleaned keys.
+
+    A key that only equals another one after cleaning is left out, so it can
+    never replace the value stored under that name.
+    """
+    seen: set[Any] = set()
+    for key, item in value.items():
+        name = clean(key, marker) if isinstance(key, str) else key
+        if name != key and (name in value or name in seen):
+            continue
+        seen.add(name)
+        yield name, item
 
 
 class Fence:
@@ -99,7 +117,7 @@ class Fence:
         if not isinstance(payload, dict):
             return _clean_value(payload, self.marker)
         fenced: dict[str, Any] = {}
-        for key, value in payload.items():
+        for key, value in _clean_keys(payload, self.marker):
             cleaned = _clean_value(value, self.marker)
             if key in self.fields and isinstance(cleaned, str):
                 cleaned = self.wrap(cleaned)

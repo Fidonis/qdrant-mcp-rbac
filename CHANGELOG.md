@@ -36,7 +36,8 @@ configured, except the fence around returned text (on by default).
 - Fenced results: the searches and `scroll_collection` wrap the text fields of
   every hit (`RBAC_FENCE_FIELDS`) in a random marker per request, named in the
   field `fence`, and remove chat template control tokens and marker look-alikes
-  from every returned string. Their descriptions say that fenced text is data.
+  from every returned string and payload key. Their descriptions say that
+  fenced text is data.
   `RBAC_FENCE_RESULTS=false` turns it off (#111).
 - `papaia.audit/1` rows for every read of stored content (with the hit count),
   every refused tool call and every `grant_access`, `revoke_access` and
@@ -44,14 +45,15 @@ configured, except the fence around returned text (on by default).
   SQLite outbox (`AUDIT_OUTBOX_PATH`, the image's volume
   `/var/lib/qdrant-mcp-rbac`) and are delivered to `papaia-audit` with the
   certificate in `AUDIT_TLS_DIR` (source `mcp-qdrant`, `AUDIT_SOURCE`).
-  Holders and collections are encoded reversibly in the object ids (#112,
-  #121).
+  Holders and collections are encoded reversibly in the object ids, also where
+  a name looks like a token value (#112, #121).
 - Grants for groups (`group:<path>`) and persons (`user:<sub>`) next to roles,
   marked with `doc_policy.holder`; `list_acl` and `grant_access` answer with a
   derived `holder_type` (#113).
 - `search_my_collections`: one text query over every collection the caller may
   read, the caller's own personal collection included, merged by reciprocal
-  rank fusion (#109, #125).
+  rank fusion; a collection whose query cannot be embedded is listed in
+  `skipped` (#109, #125).
 - Optional reranking of the text searches (`RERANK_MODEL`,
   `RERANK_CANDIDATES`, `RERANK_API_URL`); without an answer the search order
   is kept (#115).
@@ -63,13 +65,15 @@ configured, except the fence around returned text (on by default).
 - `OIDC_JWKS_URL` / `OIDC_DISCOVERY_URL` for an internal address of the
   signing keys (#122).
 - `upsert_documents` writes documents as text, embedded on the server with the
-  collection's model and class (#118).
+  collection's model and class; a hybrid collection gets the keyword vector
+  too (#118).
 - Personal collections keyed on the token subject (`PERSONAL_EMBEDDING_MODEL`,
   `PERSONAL_DATA_CLASS`, `PERSONAL_CHUNK_SIZE`, `PERSONAL_CHUNK_OVERLAP`):
   `add_personal_document`, `list_personal_documents`,
   `search_personal_documents`, `export_personal_documents`,
   `delete_personal_document`, and for global manage `export_personal_data`
-  and `erase_personal_data` (#117).
+  and `erase_personal_data` (#117). `metadata` of a document holds at most
+  16384 bytes as JSON.
 - `add_personal_document` takes a PDF, DOCX, ODT, text or Markdown file,
   extracted on the server through Apache Tika (`RBAC_EXTRACT_URL`,
   `RBAC_EXTRACT_MAX_BYTES`, `RBAC_EXTRACT_TIMEOUT`); without

@@ -26,7 +26,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_request
 from pydantic import Field, ValidationError
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
-from qdrant_client.models import FieldCondition, Filter, MatchValue, PointStruct
+from qdrant_client.models import Document, FieldCondition, Filter, MatchValue, PointStruct
 
 from auth.acl import ACL_SCROLL_PAGE_SIZE, AclResolver, acl_point_id, make_acl_point
 from auth.data_class import (
@@ -338,18 +338,31 @@ def register_tools(
         # One embedding per model and data class: each request names exactly
         # the class of the collections it serves.
         vectors: dict[tuple[str, str], list[float]] = {}
+        failed: dict[tuple[str, str], ToolError] = {}
         for _, data_class, model_name, _ in plans:
-            if (model_name, data_class) not in vectors:
-                vectors[(model_name, data_class)] = await _embed_text(
-                    query, model=model_name, data_class=data_class
-                )
+            key = (model_name, data_class)
+            if key not in vectors and key not in failed:
+                try:
+                    vectors[key] = await _embed_text(
+                        query, model=model_name, data_class=data_class
+                    )
+                except ToolError as exc:
+                    failed[key] = exc
+        if failed and not vectors:
+            # Nothing can be searched: an error says more than an empty result.
+            raise next(iter(failed.values()))
 
         rankings: list[list[dict[str, Any]]] = []
         searched: list[tuple[str, str]] = []
         redacting: dict[str, bool] = {}
         for name, data_class, model_name, dimension in plans:
-            vector = vectors[(model_name, data_class)]
             mine = own is not None and name == own[0]
+            if (model_name, data_class) in failed:
+                skip(name, failed[(model_name, data_class)], "embedding_failed")
+                if mine:
+                    skipped[-1]["personal"] = True
+                continue
+            vector = vectors[(model_name, data_class)]
             try:
                 _check_dimension(name, model_name, dimension, vector)
             except ToolError as exc:
@@ -706,6 +719,17 @@ def register_tools(
             for (pid, text, payload), vector in zip(structs_input, vectors, strict=True)
         ]
         async with qdrant_client(qdrant_url, token.token) as client:
+            if await retrieval.has_sparse_vector(client, collection):
+                # A hybrid collection: without the keyword vector the document
+                # would be missing from the BM25 ranking, and an upsert of an
+                # existing point would drop the one it has.
+                for struct, (_, text, _) in zip(structs, structs_input, strict=True):
+                    struct.vector = {
+                        "": cast("list[float]", struct.vector),
+                        retrieval.SPARSE_VECTOR: Document(
+                            text=text, model=retrieval.SPARSE_MODEL
+                        ),
+                    }
             answer = await qcoll.upsert(client, collection=collection, points=structs)
         await _audit(operation, "write", "allowed", ref=_collection_ref(collection),
                      data_class=data_class, count=len(structs))  # fmt: skip

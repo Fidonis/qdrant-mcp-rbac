@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import random
+from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import ADMIN_ROLE, error_text, structured
+from papaia_kit.audit.writer import prepare_row
 
+from auth.models import OIDCClaims
 from mcp_app import audit_ref
+from mcp_app.audit import build_row, correlation_id
 from mcp_app.audit_ref import (
     OBJECT_ID,
     collection_id,
@@ -133,3 +137,42 @@ async def test_grant_tools_name_the_grant_encoded(
     for ref in seen:
         assert ref is not None
         assert decode_grant(ref["id"]) == (holder, "reports")
+
+
+TOKEN_LIKE = [
+    "sk-finance-documents-2025",
+    "sk-slovak_contracts_archive",
+    "AKIA0000000000000000",
+    "ghp_" + "a" * 24,
+    "xoxb-0000000000",
+    "glpat-" + "a" * 20,
+    "eyJhbGciOi.payload",
+    "-----BEGIN",
+    "group:sk-finance-documents-2025",
+]
+
+
+@pytest.mark.parametrize("value", TOKEN_LIKE)
+def test_names_that_look_like_a_token_still_give_a_row(value: str, tmp_path: Path) -> None:
+    for ref in (collection_ref(value), grant_ref(value, value)):
+        assert ref is not None
+        row = build_row(
+            writer="mcp-qdrant",
+            claims=OIDCClaims(sub="u", azp="c"),
+            correlation=correlation_id(None),
+            operation="search_collection",
+            effect="read",
+            result="allowed",
+            ref=ref,
+        )
+        # The check the outbox writer runs; it raises for a rejected row.
+        prepare_row(row, 1)
+    assert decode(encode(value)) == value
+    assert decode_grant(grant_id(value, value) or "") == (value, value)
+
+
+def test_a_short_name_with_a_token_prefix_keeps_its_id() -> None:
+    assert collection_id("sk-team") == "sk-team"
+    assert collection_id("task-management-documents-archive") == (
+        "task-management-documents-archive"
+    )
