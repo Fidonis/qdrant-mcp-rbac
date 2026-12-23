@@ -1,9 +1,10 @@
 """The standard operations ``describe_access`` and ``check_access``.
 
 Both answer with the caller's own rights as this server enforces them: the
-roles in the token select grants in the ACL collection, and each grant gives
-rights on one collection. Answers carry ids (collection names, role names) and
-rights only, never a point, a payload or a vector.
+roles, the groups and the subject in the token select grants in the ACL
+collection (:mod:`auth.holders`), and each grant gives rights on one
+collection. Answers carry ids (collection names, grant holders) and rights
+only, never a point, a payload or a vector.
 
 Rights on a ``collection`` follow the access level of the caller's grant:
 
@@ -15,9 +16,11 @@ Rights on a ``collection`` follow the access level of the caller's grant:
   every collection.
 
 A ``doc_policy`` on a grant narrows which points a read returns, not the
-right itself. Rights on an ``acl_grant`` (the grants of one role, the resource
-of ``grant_access`` and ``revoke_access``) are held with global manage only,
-for every role.
+right itself. Neither does the identity filter (:mod:`auth.identity`), but on
+an identity collection the write tools are refused without global manage, so
+``rw`` gives ``read`` only there. Rights on an ``acl_grant`` (the grants of one holder: a role,
+``group:<path>`` or ``user:<sub>``; the resource of ``grant_access`` and
+``revoke_access``) are held with global manage only, for every holder.
 
 Only collections that exist count, and the server's own collections (the ACL
 and the embedding metadata) are none of the caller's resources. So a
@@ -38,7 +41,7 @@ from auth.models import QdrantAccessLevel, QdrantToken
 Right = Literal["read", "write", "delete"]
 RIGHTS: tuple[Right, ...] = ("read", "write", "delete")
 CHECK_MAX = 100
-# describe_access names the grants of every role with this pattern.
+# describe_access names the grants of every holder with this pattern.
 EVERY_ROLE = "*"
 
 _RIGHTS_OF_ACCESS: dict[QdrantAccessLevel, tuple[Right, ...]] = {
@@ -57,13 +60,20 @@ class AccessResource(BaseModel):
     id: str = Field(min_length=1, max_length=255)
 
 
-def collection_rights(token: QdrantToken, collection: str) -> tuple[Right, ...]:
-    """The rights the token's grants give on ``collection`` (existence aside)."""
+def collection_rights(
+    token: QdrantToken, collection: str, read_only: Callable[[str], bool]
+) -> tuple[Right, ...]:
+    """The rights the token's grants give on ``collection`` (existence aside).
+
+    ``read_only`` names the collections this caller cannot write to whatever the
+    grant says: the identity collections.
+    """
     if token.has_global_manage:
         return RIGHTS
     for rule in token.access_rules:
         if rule.collection == collection:
-            return _RIGHTS_OF_ACCESS[rule.access]
+            rights = _RIGHTS_OF_ACCESS[rule.access]
+            return ("read",) if rights and read_only(collection) else rights
     return ()
 
 
@@ -74,11 +84,13 @@ def _now() -> str:
 async def describe_access(
     token: QdrantToken,
     existing: Callable[[], Awaitable[Collection[str]]],
+    read_only: Callable[[str], bool],
 ) -> dict[str, Any]:
     """``{scopes, as_of}``: per set of rights the collections, and the grants with manage.
 
     ``existing`` returns the collections Qdrant holds, without the server's
-    own; it is called only when the token grants anything.
+    own; it is called only when the token grants anything. ``read_only``: see
+    :func:`collection_rights`.
     """
     scopes: list[dict[str, Any]] = []
     if token.has_global_manage or token.access_rules:
@@ -90,7 +102,7 @@ async def describe_access(
             else {rule.collection for rule in token.access_rules} & present
         )
         for collection in held:
-            rights = collection_rights(token, collection)
+            rights = collection_rights(token, collection, read_only)
             if rights:
                 groups.setdefault(rights, []).append(collection)
         # Most rights first, names in order.
@@ -114,16 +126,17 @@ async def check_access(
     resources: Sequence[AccessResource],
     right: Right,
     existing: Callable[[], Awaitable[Collection[str]]],
+    read_only: Callable[[str], bool],
 ) -> dict[str, Any]:
     """``{results}``: for each asked resource, in order, whether the caller holds ``right``.
 
     ``existing`` is called once, and only when a collection would be allowed
-    by the grants alone.
+    by the grants alone. ``read_only``: see :func:`collection_rights`.
     """
     granted = {
         r.id
         for r in resources
-        if r.type == "collection" and right in collection_rights(token, r.id)
+        if r.type == "collection" and right in collection_rights(token, r.id, read_only)
     }
     present = set(await existing()) if granted else set()
 
