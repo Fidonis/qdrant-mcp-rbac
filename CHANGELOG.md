@@ -12,14 +12,26 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Notable changes are collected here until the next release is cut. -->
 
-## [0.7.0] - 2026-12-20
+## [0.7.0] - 2026-12-23
 
 A feature release, the first after 0.5.3; the version 0.6.0 was not released
 on its own and is part of it. Grants, the ACL and the collections of 0.5.x are
 used as they are. Every new setting is off or keeps the former behaviour until
-configured, except the fence around returned text (on by default).
+configured, except the fence around returned text (on by default) and hybrid
+search (on by default, only for collections with the sparse vector
+`text-sparse`). Two inputs are read more strictly, see `Changed`.
 
 ### Added
+- Identity filter: on the collections named in `RBAC_IDENTITY_COLLECTIONS`
+  (names or glob patterns) a caller without global manage only reads points
+  that list the caller (`acl_users`) or one of the caller's groups
+  (`acl_groups`), and cannot write them. Grants on such a collection carry the
+  marker `identity_filter` in their `doc_policy`
+  (`RBAC_IDENTITY_USER_FIELD`, `RBAC_IDENTITY_USER_CLAIM`,
+  `RBAC_IDENTITY_GROUP_FIELD`, `RBAC_IDENTITY_GROUP_DENYLIST`) (#94).
+- `OIDC_ROLE_SOURCE` (`both` by default, `realm` or `client`) and
+  `OIDC_ROLE_CLIENTS` choose the roles of the token that count;
+  `OIDC_GROUPS_CLAIM` names the claim with the groups (#95).
 - Data class per collection: the field `data_class` of the collection's entry
   in `_collection_meta`, on the scale of the papaia kit (`public` to
   `professional_secret`). A collection without it is `internal`; a value off
@@ -86,6 +98,12 @@ configured, except the fence around returned text (on by default).
 - The papaia kit 0.4.0, vendored with its SHA-256 (`src/kit.lock`).
 
 ### Changed
+- `grant_access` refuses `access: "m"` for a collection other than `*`, as
+  such a grant always meant global manage. Stored grants of that kind keep
+  working and are logged when the ACL loads (#95).
+- An entry of the ACL collection with a field other than `role`, `collection`,
+  `access` and `doc_policy` is skipped as malformed; 0.5.x ignored such
+  fields. Check entries written by other tools before the upgrade.
 - Python 3.12 is the minimum (the papaia kit requires it); the image already
   ran 3.12.
 - `list_collections` adds `data_classes` and `route_class`;
@@ -108,7 +126,14 @@ configured, except the fence around returned text (on by default).
   `scripts/third-party-licenses.sh` generates, and also runs on pull requests
   into `releases/**`.
 
+### Security
+- docutils 0.23.2 replaces 0.22.4, which is affected by CVE-2026-144963 (TeX
+  injection in the LaTeX writer, high) and CVE-2026-144966 (XSS in the HTML
+  writers, medium). It is a transitive dependency (through `rich-rst`).
+
 ### Notes
+- After a rollback to 0.5.x, grants carrying the identity marker are skipped,
+  so an identity collection serves nothing instead of everything.
 - After a rollback to 0.5.x, group and person grants are skipped, not read as
   role names.
 - A rollback to 0.5.x drops the protection of personal collections, data classes
