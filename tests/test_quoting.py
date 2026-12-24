@@ -11,8 +11,10 @@ from auth.models import CollectionAccess, DocCondition, DocPolicy
 from mcp_app import quoting
 
 TEXTS = [
-    "Die Gewährleistung beträgt zwei Jahre ab Lieferung. Sie gilt nicht für Verschleißteile, "
-    "die der Kunde selbst eingebaut hat.",
+    (
+        "Die Gewährleistung beträgt zwei Jahre ab Lieferung. Sie gilt nicht für "
+        "Verschleißteile, die der Kunde selbst eingebaut hat."
+    ),
     "die der Kunde selbst eingebaut hat. Mängel sind unverzüglich schriftlich anzuzeigen.",
     "Der Preis beträgt 1.250 €. Skonto wird nicht gewährt.",
 ]
