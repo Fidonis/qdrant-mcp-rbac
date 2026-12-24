@@ -31,14 +31,19 @@ POLICY = DocPolicy(default="deny", conditions=[
     DocCondition(field="acl_tags", mode="allow", values=["public"])])
 
 
-def _hybrid(qdrant: FakeQdrant, *, text_index: bool = False) -> None:
+def _hybrid(
+    qdrant: FakeQdrant, *, text_index: bool = False, phrases: bool | None = None
+) -> None:
     async def get_collection(collection_name: str) -> Any:
         qdrant._record("get_collection", collection_name=collection_name)
         params = SimpleNamespace(
             vectors=VectorParams(size=2, distance=Distance.COSINE),
             sparse_vectors={SPARSE_VECTOR: SparseVectorParams()},
         )
-        schema = {"text": SimpleNamespace(data_type=PayloadSchemaType.TEXT)} if text_index else {}
+        index = SimpleNamespace(
+            data_type=PayloadSchemaType.TEXT, params=SimpleNamespace(phrase_matching=phrases)
+        )
+        schema = {"text": index} if text_index else {}
         return SimpleNamespace(config=SimpleNamespace(params=params), payload_schema=schema)
 
     qdrant.get_collection = get_collection  # type: ignore[method-assign]
@@ -180,3 +185,57 @@ async def test_an_existing_full_text_index_is_left_alone(
         structured(await mcp.call(
             "search_collection_by_keyword", {"collection": "c", "query": "x"}))
     assert qdrant.called("create_payload_index") == []
+
+
+async def test_the_way_to_search_can_be_chosen_per_call(
+    mcp_client: Any, endpoints: Endpoints
+) -> None:
+    async with mcp_client([ADMIN_ROLE], collections=["c"]) as (mcp, qdrant):
+        endpoints.install()
+        _hybrid(qdrant)
+        args = {"collection": "c", "query": "q"}
+        dense = structured(await mcp.call("search_collection_by_text", {**args, "mode": "dense"}))
+        both = structured(await mcp.call(
+            "search_collection_by_text", {**args, "mode": "hybrid", "rerank": True}))
+        default = structured(await mcp.call("search_collection_by_text", args))
+    first, second, third = qdrant.called("query_points")
+    assert "prefetch" not in first and "prefetch" in second and "prefetch" in third
+    assert dense["mode"] == "dense" and both["mode"] == "hybrid"
+    # Asked for, but this server has no reranker: said, not passed over.
+    assert both["reranked"] is False
+    assert "mode" not in default and "reranked" not in default
+
+
+async def test_hybrid_on_a_dense_collection_says_what_was_used(
+    mcp_client: Any, endpoints: Endpoints
+) -> None:
+    async with mcp_client([ADMIN_ROLE], collections=["c"]) as (mcp, _):
+        endpoints.install()
+        answer = structured(await mcp.call(
+            "search_collection_by_text", {"collection": "c", "query": "q", "mode": "hybrid"}))
+    assert answer["mode"] == "dense"
+
+
+async def test_a_phrase_is_matched_as_a_phrase(mcp_client: Any, endpoints: Endpoints) -> None:
+    grants = {"team": [CollectionAccess(collection="c", access="r", doc_policy=POLICY)]}
+    async with mcp_client(["team"], grants, ["c"]) as (mcp, qdrant):
+        endpoints.install()
+        _hybrid(qdrant, text_index=True, phrases=True)
+        structured(await mcp.call(
+            "search_collection_by_keyword", {"collection": "c", "query": "a b", "phrase": True}))
+    dumped = str(qdrant.called("scroll")[0]["scroll_filter"].model_dump(exclude_none=True))
+    assert "'phrase': 'a b'" in dumped and "acl_tags" in dumped
+
+
+@pytest.mark.parametrize("state", [{"text_index": False}, {"text_index": True}])
+async def test_a_phrase_without_a_fitting_index_is_refused(
+    mcp_client: Any, endpoints: Endpoints, state: dict[str, bool]
+) -> None:
+    grants = {"team": [CollectionAccess(collection="c", access="r")]}
+    async with mcp_client(["team"], grants, ["c"]) as (mcp, qdrant):
+        endpoints.install()
+        _hybrid(qdrant, **state)
+        result = await mcp.call(
+            "search_collection_by_keyword", {"collection": "c", "query": "a b", "phrase": True})
+    assert error_text(result).startswith("phrase_not_supported")
+    assert qdrant.called("scroll") == []

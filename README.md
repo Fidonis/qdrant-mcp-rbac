@@ -591,7 +591,7 @@ of the papaia kit) per
 
 - read of stored content (`search_collection`, `search_collection_by_text`,
   `scroll_collection`, `list_documents`, `search_collection_by_keyword`,
-  `read_document`, the personal reads, and one row per collection searched by
+  `read_document`, `outline_document`, `check_quotes`, the personal reads, and one row per collection searched by
   `search_my_collections`), with the number of hits in `detail.count`, and per
   such read refused for its grant or its data class (`denied`,
   `error_code: forbidden` / `class_exceeded`, `invalid_input` for a name that
@@ -875,6 +875,8 @@ counts as left out. The MCP tool annotations follow the declared effect (`read`,
 | `search_my_collections` | `r` on each collection searched |
 | `search_collection_by_keyword` | `r` on the target collection |
 | `read_document` | `r` on the target collection |
+| `outline_document` | `r` on the target collection |
+| `check_quotes` | `r` on the target collection |
 | `upsert_points` | `rw` on the target collection |
 | `delete_points` | `rw` on the target collection |
 | `upsert_documents` | `rw` on the target collection |
@@ -951,7 +953,21 @@ in any order (word tokenizer, lower case); without one Qdrant matches the query
 as an exact substring. The index is never created on behalf of a reader: a
 caller with global manage creates it with their own token on their first
 keyword search of the collection (logged as `INDEX.text`), or the ingest
-creates it.
+creates it. `phrase: true` finds the words side by side in this order only. That
+needs an index made for phrases (Qdrant 1.15 or later; an index created by this
+server from 0.8.0 on is); without one the call is refused with
+`phrase_not_supported` instead of an empty answer that reads like "not there".
+To get one, drop the payload index on the field and let it be created again.
+
+**How a text search is done** can be chosen per call, to compare the ways or to
+fit a question. `mode` (`hybrid` or `dense`) and `rerank` (`false` leaves the
+reranker out) apply to `search_collection_by_text`; the answer names what was
+really used in `mode` and `reranked`, since a collection without keyword vectors
+stays `dense` and a server without a reranker does not rerank.
+`max_per_document`, there and in `search_my_collections`, limits the hits of one
+document: without it a long document can take every place. The server then looks
+at more candidates, so other documents move up; fewer hits than `limit` mean
+that there were not more documents among them.
 
 `scroll_collection` lists raw **points** (chunks) without a query. It pages
 through the collection via the `next_offset` cursor it returns (`null` on the
@@ -972,6 +988,23 @@ document) and `next_offset` (`null` after the last page). The rights of a search
 apply to every chunk; a document without a readable chunk is answered
 `not_found`, whether it does not exist or the caller may not see it. Chunks
 without `chunk_index` are not part of a paged read.
+
+`outline_document` lists the headings of a document in order, from the payload
+field `section` the ingest writes: the heading path, the `chunk_index` it starts
+at, its number of chunks and its pages. A caller reads the part it needs with
+`read_document` and `offset` instead of the whole document. A document without
+recorded headings is one entry.
+
+`check_quotes` tells whether quotations stand in a document word for word, up to
+40 of 8 to 2000 characters per call. It compares text and asks no model. Case,
+white space, quotation marks, dashes and markdown emphasis may differ; words,
+numbers and their order may not. Words left out are marked with `...` or `[...]`,
+with at most 600 characters between the parts, and reported as `elided`. A
+quotation may cross the border of two chunks. The answer holds the status, the
+`chunk_index` and the pages, never text, and a chunk the caller may not read
+counts as absent: `not_found` does not say whether the words stand elsewhere in
+the document. Both tools look at the first 5000 chunks of a document and say so
+(`truncated`, `complete: false`) when it has more.
 
 **Page citations.** Where the ingest records the pages of a chunk in the payload
 fields `page_start` and `page_end` (counted from 1, both inclusive), the hits of the text searches
@@ -1070,7 +1103,7 @@ reads within the person's rights and nothing else, even when the person holds
 
 | Effect | Tools |
 |---|---|
-| `r` | `list_collections`, `get_collection_info`, `search_collection`, `search_collection_by_text`, `scroll_collection`, `list_documents`, `search_my_collections`, `search_collection_by_keyword`, `read_document`, `list_personal_documents`, `search_personal_documents`, `export_personal_documents`, `describe_access`, `check_access` |
+| `r` | `list_collections`, `get_collection_info`, `search_collection`, `search_collection_by_text`, `scroll_collection`, `list_documents`, `search_my_collections`, `search_collection_by_keyword`, `read_document`, `outline_document`, `check_quotes`, `list_personal_documents`, `search_personal_documents`, `export_personal_documents`, `describe_access`, `check_access` |
 | `w` | `upsert_points`, `upsert_documents`, `add_personal_document` |
 | `d` | `delete_points`, `delete_personal_document` |
 | `manage` (letter `m`) | `list_acl`, `grant_access`, `revoke_access`, `refresh_acl`, `set_collection_class`, `export_personal_data`, `erase_personal_data` |

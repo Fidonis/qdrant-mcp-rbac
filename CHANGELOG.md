@@ -12,6 +12,24 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Notable changes are collected here until the next release is cut. -->
 
+### Added
+- `check_quotes`: whether quotations stand in a document word for word, with the
+  chunk and the pages to cite. Compares text, asks no model and returns no text.
+- `outline_document`: the headings of a document in order (payload field
+  `section`), to read a part with `read_document`.
+- `max_per_document` for `search_collection_by_text` and
+  `search_my_collections`, so a long document does not crowd out the others.
+- `mode` and `rerank` for `search_collection_by_text` choose how one call is
+  searched; the answer names what was used.
+- `phrase` for `search_collection_by_keyword`. A full-text index this server
+  creates now supports phrases; one that exists is left as it is.
+- `list_documents` answers with `truncated`.
+
+### Changed
+- `search_collection_by_text`, `search_my_collections` and
+  `search_collection_by_keyword` are operations of version 2: every new
+  parameter is optional, calls without them are answered as before.
+
 ## [0.7.0] - 2026-12-23
 
 A feature release, the first after 0.5.3; the version 0.6.0 was not released

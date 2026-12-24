@@ -100,7 +100,8 @@ async def _world(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[dict[str, Any
         points = []
         for pid, dense, text, rights, index, (first, last) in CHUNKS:
             payload = {"source": "agb.pdf", "text": text, "chunk_index": index,
-                       "page_start": first, "page_end": last, **rights}
+                       "page_start": first, "page_end": last,
+                       "section": "AGB" if index < 2 else "AGB > Ware", **rights}
             points.append(PointStruct(id=pid, payload=payload, vector={
                 "": dense, SPARSE_VECTOR: Document(text=text, model=SPARSE_MODEL)}))
         await client.upsert(collection_name=hybrid, points=points, wait=True)
@@ -206,3 +207,51 @@ async def test_my_collections_search_both_with_their_own_rights(
     assert (world["hybrid"], 3) not in seen
     assert (world["plain"], 3) in seen
     assert bob["count"] == 7
+
+
+async def test_quotes_and_outline_stop_at_what_the_person_may_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    quotes = [f"Schraube {ARTICLE} verzinkt", "Preise und Zahlung", "Preise ohne Zahlung"]
+    async with _world(monkeypatch) as world:
+        mcp = world["mcp"]
+        where = {"collection": world["hybrid"], "source": "agb.pdf"}
+        world["caller"].be("alice", ["team"])
+        alice = structured(await mcp.call("check_quotes", {**where, "quotes": quotes}))
+        alice_outline = structured(await mcp.call("outline_document", where))
+        world["caller"].be("bob", ["team"])
+        bob = structured(await mcp.call("check_quotes", {**where, "quotes": quotes}))
+        bob_outline = structured(await mcp.call("outline_document", where))
+    assert [r["status"] for r in alice["results"]] == ["found", "found", "not_found"]
+    assert alice["results"][0] == {
+        "status": "found", "chunk_index": 2, "page_start": 2, "page_end": 3}
+    # Chunk 2 is alice's only: bob learns nothing about it, not even that it exists.
+    assert [r["status"] for r in bob["results"]] == ["not_found", "found", "not_found"]
+    assert [(e["payload"]["section"], e["chunks"]) for e in alice_outline["results"]] == [
+        ("AGB", 2), ("AGB > Ware", 2)]
+    assert [(e["payload"]["section"], e["chunks"]) for e in bob_outline["results"]] == [
+        ("AGB", 2), ("AGB > Ware", 1)]
+
+
+async def test_a_phrase_needs_the_words_side_by_side(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _world(monkeypatch) as world:
+        mcp, hybrid = world["mcp"], world["hybrid"]
+
+        async def search(query: str, phrase: bool) -> dict[str, Any]:
+            return await mcp.call("search_collection_by_keyword", {  # type: ignore[no-any-return]
+                "collection": hybrid, "query": query, "phrase": phrase})
+
+        world["caller"].be("bob", ["team"])
+        early = await search("Preise und", True)
+        world["caller"].be("admin", [ADMIN_ROLE])
+        structured(await search("anything", False))  # creates the index
+        world["caller"].be("bob", ["team"])
+        together = structured(await search("preise und", True))
+        apart = structured(await search("Preise Zahlung", True))
+        words = structured(await search("Zahlung Preise", False))
+        hidden = structured(await search(ARTICLE, True))
+    assert error_text(early).startswith("phrase_not_supported")
+    assert [hit["id"] for hit in together["results"]] == [2]
+    assert apart["count"] == 0
+    assert [hit["id"] for hit in words["results"]] == [2]
+    assert hidden["count"] == 0

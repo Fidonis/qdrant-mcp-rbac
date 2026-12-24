@@ -13,12 +13,13 @@ and data classes.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
 from functools import partial
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 
 import httpx
 from fastmcp import FastMCP
@@ -57,7 +58,7 @@ from qdrant import meta as qmeta
 from qdrant.client import qdrant_client
 from qdrant.names import reaches_qdrant_as_written
 
-from . import access, audit_ref, personal, retrieval
+from . import access, audit_ref, personal, quoting, retrieval
 from . import documents as docs
 from .audit import AuditLog, Effect, Result, build_row, correlation_id
 from .client_effects import client_effects_from_settings, make_gate
@@ -85,8 +86,11 @@ FENCED_TOOLS = frozenset(
         "search_personal_documents",
         "search_collection_by_keyword",
         "read_document",
+        "outline_document",
     }
 )
+# Chunks of one document that the outline and the check of quotations look at.
+_MAX_DOCUMENT_CHUNKS = 5000
 
 
 def register_tools(
@@ -200,6 +204,9 @@ def register_tools(
         limit: int = 10,
         query_filter: dict[str, Any] | None = None,
         with_payload: bool = True,
+        mode: Literal["hybrid", "dense"] | None = None,
+        rerank: bool | None = None,
+        max_per_document: int | None = None,
     ) -> dict[str, Any]:
         """Search a collection using a natural-language text query.
 
@@ -210,8 +217,15 @@ def register_tools(
         terms such as article numbers or names are found as well. Where the
         server reranks, hits come in the reranker's order with their
         ``rerank_score``. Hits carry ``page_start``/``page_end`` when the ingest
-        recorded the pages. Requires read access, and a data class of the
-        collection at most the route class of the request.
+        recorded the pages, and ``section`` in the payload names the headings a
+        passage stands under.
+
+        ``max_per_document`` limits the hits of one document, so that a long
+        document does not crowd out the others; use it for questions across
+        many documents. ``mode`` (``hybrid`` or ``dense``) and ``rerank``
+        override how the server searches, for comparing the ways; the answer
+        names what was used in ``mode`` and ``reranked``. Requires read access,
+        and a data class of the collection at most the route class of the request.
         """
         if not query.strip():
             raise ToolError("query must be a non-empty string")
@@ -225,16 +239,34 @@ def register_tools(
             )
             if deny_all:
                 return {**_fenced([]), "count": 0}, 0
+            use_reranker = reranker.enabled and rerank is not False
+            hybrid = mode != "dense" and await _is_hybrid(collection)
+            depth = reranker.depth(limit) if use_reranker else limit
+            if max_per_document is not None:
+                depth = max(depth, retrieval.spread_depth(limit))
             hits = await _text_hits(
-                token, collection, query, vector, reranker.depth(limit), effective_filter
+                token, collection, query, vector, depth, effective_filter, hybrid=hybrid
             )
+            if max_per_document is not None and use_reranker:
+                # More candidates than the reranker is set up for would only
+                # make it slow; the best of each document are enough.
+                hits = retrieval.limit_per_document(hits, max(max_per_document, 3))
+                hits = hits[: reranker.depth(limit)]
             extra: dict[str, Any] = {}
-            if reranker.enabled:
+            if mode is not None:
+                extra["mode"] = "hybrid" if hybrid else "dense"
+            if rerank and not use_reranker:
+                extra["reranked"] = False
+            if use_reranker:
                 reranked = await reranker.rerank(
-                    query, hits, top_k=limit, data_class=data_class
-                )
+                    query, hits, data_class=data_class,
+                    top_k=limit if max_per_document is None else len(hits),
+                )  # fmt: skip
                 extra["reranked"] = reranked is not None
-                hits = reranked if reranked is not None else hits[:limit]
+                hits = reranked if reranked is not None else hits
+            if max_per_document is not None:
+                hits = retrieval.limit_per_document(hits, max_per_document)
+            hits = hits[:limit]
             results = retrieval.shape_hits(_redacted(hits, redact), with_payload=with_payload)
             return {**_fenced(results), "count": len(results), **extra}, len(results)
 
@@ -244,6 +276,7 @@ def register_tools(
         query: str,
         limit: int = 10,
         collections: list[str] | None = None,
+        max_per_document: int | None = None,
     ) -> dict[str, Any]:
         """Search every collection you may read with one natural-language query.
 
@@ -257,7 +290,9 @@ def register_tools(
         example ``no_embedding_model``), so an empty result can be explained.
         Without ``collections`` your own personal collection is searched as
         well (only yours, with only your documents); its hits carry
-        ``personal: true``. Requires read access on each collection searched.
+        ``personal: true``. ``max_per_document`` limits the hits of one
+        document, so that a long document does not crowd out the others.
+        Requires read access on each collection searched.
         """
         operation = "search_my_collections"
         if not query.strip():
@@ -299,6 +334,10 @@ def register_tools(
                 exists = False
             if not exists:
                 own = None
+
+        depth = reranker.depth(limit)
+        if max_per_document is not None:
+            depth = max(depth, retrieval.spread_depth(limit))
 
         # (collection, data class, embedding model, vector size)
         plans: list[tuple[str, str, str, int | None]] = []
@@ -374,7 +413,7 @@ def register_tools(
                 try:
                     async with qdrant_client(qdrant_url, service_token_factory()) as client:
                         own_found = await personal.own_hits(
-                            client, name, own[1], vector, reranker.depth(limit)
+                            client, name, own[1], vector, depth
                         )
                 except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
                     logger.info("Search of the personal collection failed: %s",
@@ -394,7 +433,7 @@ def register_tools(
             if not deny_all:
                 try:
                     hits = await _text_hits(
-                        token, name, query, vector, reranker.depth(limit), effective_filter
+                        token, name, query, vector, depth, effective_filter
                     )
                 except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
                     logger.info(
@@ -408,11 +447,27 @@ def register_tools(
             redacting[name] = redact
             searched.append((name, data_class))
 
+        if max_per_document is not None:
+            # The reranker chooses among a few passages of each document. A
+            # document belongs to one collection, so limiting every ranking
+            # limits the merged one.
+            choice = max(max_per_document, 3) if reranker.enabled else max_per_document
+            rankings = [retrieval.limit_per_document(r, choice) for r in rankings]
+
         extra: dict[str, Any] = {}
         merged: list[dict[str, Any]] | None = None
         if reranker.enabled:
-            merged = await _rerank_by_class(query, rankings, limit)
+            merged = await _rerank_by_class(
+                query, rankings, limit if max_per_document is None else reranker.candidates
+            )
             extra["reranked"] = merged is not None
+            if max_per_document is not None:
+                if merged is not None:
+                    merged = retrieval.limit_per_document(merged, max_per_document)[:limit]
+                else:
+                    rankings = [
+                        retrieval.limit_per_document(r, max_per_document) for r in rankings
+                    ]
         if merged is None:
             merged = retrieval.fuse_ranked([r[:limit] for r in rankings], limit)
         merged = [
@@ -447,14 +502,18 @@ def register_tools(
         offset: str | int | None = None,
         query_filter: dict[str, Any] | None = None,
         with_payload: bool = True,
+        phrase: bool = False,
     ) -> dict[str, Any]:
         """Find the chunks whose text contains the words of ``query`` exactly.
 
         Use it for article numbers, codes, names and other exact terms. With
         the collection's full-text index every word of ``query`` must occur in
         the chunk text, in any order; without that index ``query`` must occur
-        as written. Hits are not ranked; page through them with the returned
-        ``next_offset`` (``null`` on the last page). Requires read access.
+        as written. ``phrase: true`` finds the words next to each other in this
+        order only, and needs a full-text index made for phrases
+        (``phrase_not_supported`` otherwise). Hits are not ranked; page through
+        them with the returned ``next_offset`` (``null`` on the last page).
+        Requires read access.
         """
         if not query.strip():
             raise ToolError("query must be a non-empty string")
@@ -469,6 +528,8 @@ def register_tools(
                 return {**_fenced([]), "count": 0, "next_offset": None}, 0
             if token.has_global_manage:
                 await _ensure_text_index(token, collection)
+            if phrase:
+                await _require_phrases(collection)
             async with qdrant_client(qdrant_url, token.token) as client:
                 hits, next_offset = await retrieval.keyword(
                     client,
@@ -478,6 +539,7 @@ def register_tools(
                     limit=limit,
                     offset=offset,
                     query_filter=effective_filter,
+                    phrase=phrase,
                 )
             results = retrieval.shape_hits(_redacted(hits, redact), with_payload=with_payload)
             answer = {**_fenced(results), "count": len(results), "next_offset": next_offset}
@@ -583,7 +645,12 @@ def register_tools(
                 }
                 for h in hits
             ]
-            return {"documents": documents, "count": len(documents)}, len(documents)
+            # Says that the list may go on: a count equal to the limit is no total.
+            return {
+                "documents": documents,
+                "count": len(documents),
+                "truncated": len(documents) >= limit,
+            }, len(documents)
 
         return await _audited_read("list_documents", collection, data_class, run)
 
@@ -638,6 +705,66 @@ def register_tools(
             return answer, len(results)
 
         return await _audited_read("read_document", collection, data_class, run)
+
+    async def outline_document(collection: str, source: str) -> dict[str, Any]:
+        """The headings of one document in order, to find the part worth reading.
+
+        ``source`` names the document as search hits and ``list_documents`` do.
+        Each entry names the heading path in ``payload.section`` (``null`` for
+        text under no heading), the ``chunk_index`` it starts at, its number of
+        ``chunks`` and, where recorded, the pages. Read the part with
+        ``read_document`` and ``offset`` = ``chunk_index``. Documents without
+        recorded headings come back as one entry. The rights of a search apply.
+        Requires read access.
+        """
+        token = await _require_read(collection, "outline_document")
+        data_class = await _guard_class(collection, "outline_document")
+
+        async def run() -> tuple[dict[str, Any], int]:
+            chunks, truncated, redact = await _whole_document(
+                token, collection, source,
+                [retrieval.CHUNK_INDEX_FIELD, *retrieval.PAGE_FIELDS, "section"],
+            )  # fmt: skip
+            entries = quoting.outline(_redacted(chunks, redact), retrieval.PAGE_FIELDS)
+            answer = {
+                **_fenced(entries),
+                "count": len(entries),
+                "total_chunks": len(chunks),
+                "truncated": truncated,
+            }
+            return answer, len(entries)
+
+        return await _audited_read("outline_document", collection, data_class, run)
+
+    async def check_quotes(
+        collection: str, source: str, quotes: list[str]
+    ) -> dict[str, Any]:
+        """Check that quotations stand in a document word for word.
+
+        Use it before you hand a quotation on. ``source`` names the document as
+        search hits do. ``results`` answers for each quotation, in the asked
+        order: ``status`` ``found``, ``not_found`` or ``too_short``; for a found
+        one the ``chunk_index`` and, where recorded, the pages to cite. Case,
+        white space, quotation marks and dashes may differ; words, numbers and
+        their order may not. Words left out with ``...`` are accepted and
+        reported as ``elided``. ``not_found`` means not in the part of the document you may
+        read; correct the quotation or leave it out. ``complete: false`` says that a very
+        long document was only checked in part. Requires read access.
+        """
+        token = await _require_read(collection, "check_quotes")
+        data_class = await _guard_class(collection, "check_quotes")
+
+        async def run() -> tuple[dict[str, Any], int]:
+            chunks, truncated, _ = await _whole_document(
+                token, collection, source,
+                [retrieval.CHUNK_INDEX_FIELD, *retrieval.PAGE_FIELDS, text_field],
+            )  # fmt: skip
+            # Comparing is pure computation over up to a few megabytes.
+            results = await asyncio.to_thread(quoting.check, chunks, quotes, text_field)
+            found = sum(1 for result in results if result["status"] == "found")
+            return {"results": results, "found": found, "complete": not truncated}, found
+
+        return await _audited_read("check_quotes", collection, data_class, run)
 
     async def upsert_points(
         collection: str,
@@ -1208,9 +1335,12 @@ def register_tools(
         vector: list[float],
         limit: int,
         effective_filter: dict[str, Any] | None,
+        hybrid: bool | None = None,
     ) -> list[dict[str, Any]]:
-        """Dense or hybrid hits of ``collection``, with payload."""
-        hybrid = await _is_hybrid(collection)
+        """Dense or hybrid hits of ``collection``, with payload; as the collection
+        allows, unless ``hybrid`` says which."""
+        if hybrid is None:
+            hybrid = await _is_hybrid(collection)
         async with qdrant_client(qdrant_url, token.token) as client:
             return await retrieval.query_text(
                 client,
@@ -1221,6 +1351,39 @@ def register_tools(
                 limit=limit,
                 query_filter=effective_filter,
             )
+
+    async def _require_phrases(collection: str) -> None:
+        """Refuse a phrase search the index cannot answer: Qdrant would match
+        something else, and an empty result would look like an answer."""
+        async with qdrant_client(qdrant_url, service_token_factory()) as client:
+            if not await retrieval.supports_phrases(client, collection, text_field):
+                raise ToolError(
+                    f"phrase_not_supported: collection '{collection}' has no full-text index "
+                    "made for phrases"
+                )
+
+    async def _whole_document(
+        token: QdrantToken, collection: str, source: str, fields: list[str]
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        """``(chunks, truncated, redact)`` of a document the caller may read."""
+        effective_filter, deny_all, redact = await _read_filter(token, collection, None)
+        chunks: list[dict[str, Any]] = []
+        truncated = False
+        if not deny_all:
+            async with qdrant_client(qdrant_url, token.token) as client:
+                chunks, truncated = await retrieval.document_chunks(
+                    client,
+                    collection=collection,
+                    source=source,
+                    rights=effective_filter,
+                    fields=fields,
+                    max_chunks=_MAX_DOCUMENT_CHUNKS,
+                )
+        if not chunks:
+            raise ToolError(
+                f"not_found: no readable document of that source in collection '{collection}'"
+            )
+        return chunks, truncated, redact
 
     async def _ensure_text_index(token: QdrantToken, collection: str) -> None:
         """Create the full-text index on the text field; global manage only.
@@ -1625,6 +1788,8 @@ def register_tools(
         search_my_collections,
         search_collection_by_keyword,
         read_document,
+        outline_document,
+        check_quotes,
         upsert_points,
         delete_points,
         upsert_documents,
