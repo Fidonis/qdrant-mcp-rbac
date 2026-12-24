@@ -63,6 +63,17 @@ TOOLS_07: dict[str, dict[str, bool]] = {
         "query_filter": False, "with_payload": False,
     },
 }
+# Read tools added in 0.8.0.
+TOOLS_08: dict[str, dict[str, bool]] = {
+    "outline_document": {"collection": True, "source": True},
+    "check_quotes": {"collection": True, "source": True, "quotes": True},
+}
+# Optional parameters added in 0.8.0; the operation then has version 2.
+ADDED_PARAMETERS: dict[str, set[str]] = {
+    "search_collection_by_text": {"mode", "rerank", "max_per_document"},
+    "search_my_collections": {"max_per_document"},
+    "search_collection_by_keyword": {"phrase"},
+}
 # Added in 0.7.0 (with the data class).
 ADDED_06 = {"set_collection_class"}
 
@@ -79,8 +90,8 @@ def test_declaration_names_every_tool_once() -> None:
     assert data["entry"] == "qdrant.collections"
     assert data["audience"] == "mcp-qdrant"
     names = [op["name"] for op in data["operations"]]
-    assert len(names) == len(set(names)) == 15 + len(TOOLS_07) + len(TOOLS_TEXT)
-    assert set(names) == set(TOOLS_04) | STANDARD | ADDED_06 | set(TOOLS_07) | set(TOOLS_TEXT)
+    assert len(names) == len(set(names)) == 15 + len(TOOLS_07) + len(TOOLS_TEXT) + len(TOOLS_08)
+    assert set(names) == set(TOOLS_04) | STANDARD | ADDED_06 | set(TOOLS_07) | set(TOOLS_TEXT) | set(TOOLS_08)
 
 
 async def test_tools_list_reports_exactly_the_declared_operations(
@@ -108,9 +119,11 @@ async def test_annotations_follow_effect_and_retry(tools: dict[str, Any]) -> Non
 
 
 async def test_tools_of_04_keep_their_parameters(tools: dict[str, Any]) -> None:
-    for name, parameters in {**TOOLS_04, **TOOLS_07, **TOOLS_TEXT}.items():
+    for name, parameters in {**TOOLS_04, **TOOLS_07, **TOOLS_TEXT, **TOOLS_08}.items():
         schema = tools[name]["inputSchema"]
-        assert set(schema.get("properties", {})) == set(parameters), name
+        added = ADDED_PARAMETERS.get(name, set())
+        assert set(schema.get("properties", {})) == set(parameters) | added, name
+        assert OPERATIONS[name].version == (2 if added else 1), name
         required = {p for p, needed in parameters.items() if needed}
         assert set(schema.get("required", [])) == required, name
         assert schema["additionalProperties"] is False, name
@@ -291,7 +304,9 @@ async def test_the_tools_of_04_answer(mcp_client: Any, monkeypatch: pytest.Monke
     }
     assert answers["search_collection"]["count"] == 1
     assert answers["search_collection_by_text"]["count"] == 1
-    assert answers["list_documents"] == {"documents": [{"source": "a.md", "chunks": 2}], "count": 1}
+    assert answers["list_documents"] == {
+        "documents": [{"source": "a.md", "chunks": 2}], "count": 1, "truncated": False
+    }
     assert answers["upsert_points"] == {"status": "completed", "operation_id": 7}
     assert answers["grant_access"]["granted"]["doc_policy"]["default"] == "deny"
     assert answers["revoke_access"] == {"removed": True}

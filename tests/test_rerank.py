@@ -160,3 +160,54 @@ async def test_my_collections_fall_back_to_rank_fusion(
         answer = structured(await mcp.call("search_my_collections", {"query": "q", "limit": 2}))
     assert answer["reranked"] is False
     assert sorted(hit["id"] for hit in answer["results"]) == ["a0", "b0"]
+
+
+def _two_documents(qdrant: FakeQdrant) -> None:
+    """A long document fills the first ranks, a short one comes last."""
+
+    async def query_points(**kwargs: Any) -> Any:
+        qdrant._record("query_points", **kwargs)
+        hits = [("long.md", i) for i in range(20)] + [("short.md", 0), ("short.md", 1)]
+        return SimpleNamespace(points=[
+            SimpleNamespace(id=f"{source}{i}", score=1 - rank / 100,
+                            payload={"source": source, "text": f"{source}{i}"}, version=0)
+            for rank, (source, i) in enumerate(hits[: kwargs["limit"]])
+        ])
+
+    qdrant.query_points = query_points  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("settings", [{}, ON])
+async def test_a_long_document_leaves_room_for_the_others(
+    mcp_client: Any, endpoints: Endpoints, settings: dict[str, Any]
+) -> None:
+    async with mcp_client([ADMIN_ROLE], collections=["c"], settings=settings) as (mcp, qdrant):
+        _two_documents(qdrant)
+        endpoints.install()
+        endpoints.scores = {"long.md2": 0.9, "short.md0": 0.8, "long.md0": 0.7}
+        one = structured(await mcp.call("search_collection_by_text", {
+            "collection": "c", "query": "q", "limit": 3, "max_per_document": 1}))
+        everywhere = structured(await mcp.call(
+            "search_my_collections", {"query": "q", "limit": 3, "max_per_document": 1}))
+        plain = structured(await mcp.call(
+            "search_collection_by_text", {"collection": "c", "query": "q", "limit": 3}))
+    assert [h["payload"]["source"] for h in plain["results"]] == ["long.md"] * 3
+    for answer in (one, everywhere):
+        sources = [h["payload"]["source"].splitlines()[-1] for h in answer["results"]]
+        assert sources == ["long.md", "short.md"]
+    if settings:
+        assert one["results"][0]["id"] == "long.md2"
+        # The reranker never gets more than it is set up for.
+        assert all(len(body["documents"]) <= 6 for _, body in endpoints.called("/rerank"))
+
+
+async def test_the_reranker_can_be_left_out_of_a_call(
+    mcp_client: Any, endpoints: Endpoints
+) -> None:
+    async with mcp_client([ADMIN_ROLE], collections=["c"], settings=ON) as (mcp, qdrant):
+        _candidates(qdrant)
+        endpoints.install()
+        answer = structured(await mcp.call("search_collection_by_text", {
+            "collection": "c", "query": "q", "limit": 2, "rerank": False}))
+    assert [hit["id"] for hit in answer["results"]] == ["c0", "c1"]
+    assert endpoints.called("/rerank") == [] and "reranked" not in answer
