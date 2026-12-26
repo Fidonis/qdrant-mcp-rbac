@@ -6,8 +6,9 @@ checked before the tool runs. The standard operations ``describe_access`` and
 ``check_access`` answer with the caller's own rights (:mod:`mcp_app.access`).
 
 Every read of stored content checks the collection's data class against the
-route class of the request (:mod:`auth.data_class`), hands the content over
-fenced (:mod:`mcp_app.fence`) and leaves a ``papaia.audit/1`` row
+route class of the request (:mod:`auth.data_class`), names the stored class on
+the result (:mod:`mcp_app.result_class`), hands the content over fenced
+(:mod:`mcp_app.fence`) and leaves a ``papaia.audit/1`` row
 (:mod:`mcp_app.audit`), as do refusals for the class and changes of grants
 and data classes.
 """
@@ -24,6 +25,7 @@ import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_request
+from fastmcp.tools import ToolResult
 from pydantic import Field, ValidationError
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from qdrant_client.models import Document, FieldCondition, Filter, MatchValue, PointStruct
@@ -36,7 +38,9 @@ from auth.data_class import (
     ROUTE_CLASS_HEADER,
     collection_class,
     exceeds,
+    highest_stored,
     route_class,
+    stored_class,
 )
 from auth.doc_filter import DENY_ALL, build_doc_filter, combine_with_user_filter
 from auth.holders import holder_error, holder_type
@@ -64,6 +68,7 @@ from .client_effects import client_effects_from_settings, make_gate
 from .fence import DESCRIPTION_NOTE, Fence
 from .middleware import STATE_CLAIMS, STATE_QDRANT_TOKEN
 from .operations import CLIENT_EFFECT_OF, OPERATIONS, declared_tool
+from .result_class import named
 
 logger = logging.getLogger(__name__)
 
@@ -169,11 +174,11 @@ def register_tools(
         limit: int = 10,
         query_filter: dict[str, Any] | None = None,
         with_payload: bool = True,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Run a vector similarity search. Requires read access, and a data class
         of the collection at most the route class of the request."""
         token = await _require_read(collection, "search_collection")
-        data_class = await _guard_class(collection, "search_collection")
+        data_class, stored = await _guard_class(collection, "search_collection")
 
         async def run() -> tuple[dict[str, Any], int]:
             effective_filter, deny_all, redact = await _read_filter(
@@ -192,7 +197,7 @@ def register_tools(
                 )
             return {**_fenced(_redacted(results, redact)), "count": len(results)}, len(results)
 
-        return await _audited_read("search_collection", collection, data_class, run)
+        return await _audited_read("search_collection", collection, data_class, stored, run)
 
     async def search_collection_by_text(
         collection: str,
@@ -200,7 +205,7 @@ def register_tools(
         limit: int = 10,
         query_filter: dict[str, Any] | None = None,
         with_payload: bool = True,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Search a collection using a natural-language text query.
 
         The query is embedded via the server's configured OpenAI-compatible
@@ -216,7 +221,7 @@ def register_tools(
         if not query.strip():
             raise ToolError("query must be a non-empty string")
         token = await _require_read(collection, "search_collection_by_text")
-        data_class = await _guard_class(collection, "search_collection_by_text")
+        data_class, stored = await _guard_class(collection, "search_collection_by_text")
 
         async def run() -> tuple[dict[str, Any], int]:
             vector = await _query_vector(collection, query, data_class)
@@ -238,13 +243,15 @@ def register_tools(
             results = retrieval.shape_hits(_redacted(hits, redact), with_payload=with_payload)
             return {**_fenced(results), "count": len(results), **extra}, len(results)
 
-        return await _audited_read("search_collection_by_text", collection, data_class, run)
+        return await _audited_read(
+            "search_collection_by_text", collection, data_class, stored, run
+        )
 
     async def search_my_collections(
         query: str,
         limit: int = 10,
         collections: list[str] | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Search every collection you may read with one natural-language query.
 
         Searches all collections you hold read access on, or only the ones
@@ -300,15 +307,15 @@ def register_tools(
             if not exists:
                 own = None
 
-        # (collection, data class, embedding model, vector size)
-        plans: list[tuple[str, str, str, int | None]] = []
+        # (collection, data class, stored class, embedding model, vector size)
+        plans: list[tuple[str, str, str | None, str, int | None]] = []
         if own is not None:
             name = own[0]
             try:
                 # Refused here (class_exceeded) when the route class of the
                 # request is below the class of the personal collection,
                 # before its query is embedded with that class.
-                data_class = await _guard_class(name, operation)
+                data_class, stored = await _guard_class(name, operation)
                 meta = await _read_meta(name)
                 model_name = personal.embedding_model(meta, settings)
             except ToolError as exc:
@@ -318,12 +325,12 @@ def register_tools(
             else:
                 dimension = (meta or {}).get("vector_dimension")
                 plans.append((
-                    name, data_class, model_name,
+                    name, data_class, stored, model_name,
                     dimension if isinstance(dimension, int) else None,
                 ))  # fmt: skip
         for name in targets:
             try:
-                data_class = await _guard_class(name, operation)
+                data_class, stored = await _guard_class(name, operation)
                 meta = await _read_meta(name)
             except ToolError as exc:
                 skip(name, exc, "unavailable")
@@ -333,13 +340,13 @@ def register_tools(
             except ToolError as exc:
                 skip(name, ToolError(f"no_embedding_model: {exc}"), "no_embedding_model")
                 continue
-            plans.append((name, data_class, model_name, dimension))
+            plans.append((name, data_class, stored, model_name, dimension))
 
         # One embedding per model and data class: each request names exactly
         # the class of the collections it serves.
         vectors: dict[tuple[str, str], list[float]] = {}
         failed: dict[tuple[str, str], ToolError] = {}
-        for _, data_class, model_name, _ in plans:
+        for _, data_class, _, model_name, _ in plans:
             key = (model_name, data_class)
             if key not in vectors and key not in failed:
                 try:
@@ -353,9 +360,9 @@ def register_tools(
             raise next(iter(failed.values()))
 
         rankings: list[list[dict[str, Any]]] = []
-        searched: list[tuple[str, str]] = []
+        searched: list[tuple[str, str, str | None]] = []
         redacting: dict[str, bool] = {}
-        for name, data_class, model_name, dimension in plans:
+        for name, data_class, stored, model_name, dimension in plans:
             mine = own is not None and name == own[0]
             if (model_name, data_class) in failed:
                 skip(name, failed[(model_name, data_class)], "embedding_failed")
@@ -387,7 +394,7 @@ def register_tools(
                     for hit in own_found
                 ])  # fmt: skip
                 redacting[name] = False
-                searched.append((name, data_class))
+                searched.append((name, data_class, stored))
                 continue
             effective_filter, deny_all, redact = await _read_filter(token, name, None)
             hits: list[dict[str, Any]] = []
@@ -406,7 +413,7 @@ def register_tools(
                 [{**hit, "collection": name, "_class": data_class} for hit in hits]
             )
             redacting[name] = redact
-            searched.append((name, data_class))
+            searched.append((name, data_class, stored))
 
         extra: dict[str, Any] = {}
         merged: list[dict[str, Any]] | None = None
@@ -422,7 +429,7 @@ def register_tools(
             _redacted([hit], redacting[hit["collection"]])[0] for hit in merged
         ]
         results = retrieval.shape_hits(merged, with_payload=True)
-        for name, data_class in searched:
+        for name, data_class, _ in searched:
             count = sum(1 for hit in results if hit["collection"] == name)
             await _audit(
                 operation,
@@ -432,13 +439,15 @@ def register_tools(
                 data_class=data_class,
                 count=count,
             )
-        return {
+        answer = {
             **_fenced(results),
             "count": len(results),
-            "collections": [name for name, _ in searched],
+            "collections": [name for name, _, _ in searched],
             "skipped": skipped,
             **extra,
         }
+        # Over every searched collection, with or without a hit.
+        return named(answer, highest_stored(stored for _, _, stored in searched))
 
     async def search_collection_by_keyword(
         collection: str,
@@ -447,7 +456,7 @@ def register_tools(
         offset: str | int | None = None,
         query_filter: dict[str, Any] | None = None,
         with_payload: bool = True,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Find the chunks whose text contains the words of ``query`` exactly.
 
         Use it for article numbers, codes, names and other exact terms. With
@@ -459,7 +468,7 @@ def register_tools(
         if not query.strip():
             raise ToolError("query must be a non-empty string")
         token = await _require_read(collection, "search_collection_by_keyword")
-        data_class = await _guard_class(collection, "search_collection_by_keyword")
+        data_class, stored = await _guard_class(collection, "search_collection_by_keyword")
 
         async def run() -> tuple[dict[str, Any], int]:
             effective_filter, deny_all, redact = await _read_filter(
@@ -483,7 +492,9 @@ def register_tools(
             answer = {**_fenced(results), "count": len(results), "next_offset": next_offset}
             return answer, len(results)
 
-        return await _audited_read("search_collection_by_keyword", collection, data_class, run)
+        return await _audited_read(
+            "search_collection_by_keyword", collection, data_class, stored, run
+        )
 
     async def scroll_collection(
         collection: str,
@@ -491,7 +502,7 @@ def register_tools(
         offset: str | int | None = None,
         query_filter: dict[str, Any] | None = None,
         with_payload: bool = True,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """List points in a collection without a query (full inventory).
 
         Returns up to *limit* points from *collection*, optionally starting
@@ -503,7 +514,7 @@ def register_tools(
         collection at most the route class of the request.
         """
         token = await _require_read(collection, "scroll_collection")
-        data_class = await _guard_class(collection, "scroll_collection")
+        data_class, stored = await _guard_class(collection, "scroll_collection")
 
         async def run() -> tuple[dict[str, Any], int]:
             effective_filter, deny_all, redact = await _read_filter(
@@ -523,13 +534,13 @@ def register_tools(
             answer = _fenced(_redacted(results, redact))
             return {**answer, "next_offset": next_offset}, len(results)
 
-        return await _audited_read("scroll_collection", collection, data_class, run)
+        return await _audited_read("scroll_collection", collection, data_class, stored, run)
 
     async def list_documents(
         collection: str,
         limit: int = 1000,
         query_filter: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """List the distinct documents in a collection with their chunk counts.
 
         Documents are stored as multiple overlapping chunks (points); this tool
@@ -543,7 +554,7 @@ def register_tools(
         the request.
         """
         token = await _require_read(collection, "list_documents")
-        data_class = await _guard_class(collection, "list_documents")
+        data_class, stored = await _guard_class(collection, "list_documents")
 
         async def run() -> tuple[dict[str, Any], int]:
             effective_filter, deny_all, _ = await _read_filter(token, collection, query_filter)
@@ -585,14 +596,14 @@ def register_tools(
             ]
             return {"documents": documents, "count": len(documents)}, len(documents)
 
-        return await _audited_read("list_documents", collection, data_class, run)
+        return await _audited_read("list_documents", collection, data_class, stored, run)
 
     async def read_document(
         collection: str,
         source: str,
         offset: int = 0,
         limit: int = 20,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Read one document in order, a page of chunks per call.
 
         ``source`` names the document as search hits and ``list_documents`` do.
@@ -606,7 +617,7 @@ def register_tools(
         readable chunk is answered ``not_found``. Requires read access.
         """
         token = await _require_read(collection, "read_document")
-        data_class = await _guard_class(collection, "read_document")
+        data_class, stored = await _guard_class(collection, "read_document")
 
         async def run() -> tuple[dict[str, Any], int]:
             effective_filter, deny_all, redact = await _read_filter(token, collection, None)
@@ -637,7 +648,7 @@ def register_tools(
             }
             return answer, len(results)
 
-        return await _audited_read("read_document", collection, data_class, run)
+        return await _audited_read("read_document", collection, data_class, stored, run)
 
     async def upsert_points(
         collection: str,
@@ -1376,10 +1387,12 @@ def register_tools(
         }
         return {name: collection_class(found.get(name)) for name in collections}
 
-    async def _guard_class(collection: str, operation: str) -> str:
-        """The class of ``collection``; refused when above the route class."""
+    async def _guard_class(collection: str, operation: str) -> tuple[str, str | None]:
+        """The class of ``collection`` and the class stored with it (``None``:
+        none); refused when the class is above the route class."""
+        meta = await _read_meta(collection)
         data_class = collection_class(
-            await _read_meta(collection),
+            meta,
             # A personal collection without an entry or a class keeps its own.
             default=settings.personal_data_class if is_personal(collection)
             else DEFAULT_COLLECTION_CLASS,
@@ -1406,15 +1419,17 @@ def register_tools(
                 f"{CLASS_EXCEEDED}: collection '{collection}' holds data of class "
                 f"'{data_class}', above the route class '{route}' of this request"
             )
-        return data_class
+        return data_class, stored_class(meta)
 
     async def _audited_read(
         operation: str,
         collection: str,
         data_class: str,
+        stored: str | None,
         run: Callable[[], Awaitable[tuple[dict[str, Any], int]]],
-    ) -> dict[str, Any]:
-        """Run a read and leave its row: the hit count, never a query or content."""
+    ) -> dict[str, Any] | ToolResult:
+        """Run a read and leave its row: the hit count, never a query or content.
+        The result names ``stored``, the class stored with the collection."""
         ref = _collection_ref(collection)
         try:
             answer, count = await run()
@@ -1424,7 +1439,7 @@ def register_tools(
                          error_code=code)  # fmt: skip
             raise
         await _audit(operation, "read", "allowed", ref=ref, data_class=data_class, count=count)
-        return answer
+        return named(answer, stored)
 
     def _fenced(results: list[dict[str, Any]]) -> dict[str, Any]:
         """``{results}`` with every hit fenced, and the marker in ``fence``."""
