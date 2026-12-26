@@ -239,7 +239,7 @@ uv run pytest -q
 | `tests/test_operations.py` | Declared operations: `tools/list` against `operations.json`, annotations, unchanged parameters, `invalid_input` refusals, every tool answering |
 | `tests/test_hybrid.py` | Hybrid query (rights filter on every prefetch), dense fallback, class header, keyword search, full-text index only for global manage |
 | `tests/test_my_collections.py` | `search_my_collections`: readable collections only, rights per collection, models, refusals, skips, rank fusion, the caller's own personal collection (owner filter, `personal` marker, skipped above the route class) |
-| `tests/test_result_class.py` | `_meta["papaia/data_class"]`: every read and personal tool with and without a stored class, off-scale values, the highest class over several collections |
+| `tests/test_result_class.py` | `_meta["papaia/data_class"]`: every read and personal tool with and without a stored class, off-scale values, the highest class over several collections, the fixed class of the collection descriptions |
 | `tests/test_read_document.py` | `read_document`: order, paging, refusal, rights in every filter; page citations on hits |
 | `tests/test_rerank.py` | Reranking: order, N candidates to K, class header per request, fallback on errors and bad answers, off by default |
 | `tests/test_role_source.py` | `OIDC_ROLE_SOURCE`, `OIDC_ROLE_CLIENTS`, the groups claim, `m` grants only for `*` |
@@ -430,12 +430,15 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
   stored content checks the class after the grant and before Qdrant or the
   embedding endpoint is called, global manage included. A metadata read that
   fails for any reason other than a missing collection or entry refuses the call.
-- **A result names only a stored class.** `_meta["papaia/data_class"]`
+- **A content result names only a stored class.** `_meta["papaia/data_class"]`
   (`mcp_app/result_class.py`) says how sensitive the content of a result is.
   It is set from the class stored with every collection the content comes from,
   never from the `internal` or `PERSONAL_DATA_CLASS` a collection without one is
   checked as. A read of one collection goes through `_audited_read`, which takes
-  the stored class from `_guard_class`.
+  the stored class from `_guard_class`. The one exception are the results that
+  only describe collections (`list_collections`, `get_collection_info`): they
+  name the fixed `DESCRIPTION_CLASS`. Never give it to a result that returns
+  stored content.
 - **Audit rows carry identifiers only.** Never put a query, filter, vector,
   payload or token into a `papaia.audit/1` row; recording never fails the call.
 - **The papaia kit is vendored.** `src/kit.lock` names the wheel under

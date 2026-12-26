@@ -255,6 +255,58 @@ async def test_the_own_personal_collection_counts(
 
 
 # --------------------------------------------------------------------------
+# Descriptions of collections
+# --------------------------------------------------------------------------
+
+# Collection "a" holds a high class, "b" none, "c" one off the scale.
+MIXED: dict[str, dict[str, Any] | None] = {
+    "a": {"data_class": "special"},
+    "b": None,
+    "c": {"data_class": "top-secret"},
+}
+
+
+@pytest.mark.parametrize("roles", [["team"], [ADMIN_ROLE]])
+async def test_the_listing_names_internal_whatever_the_collections_hold(
+    mcp_client: Any, roles: list[str]
+) -> None:
+    async with mcp_client(roles, _grants(*MIXED), list(MIXED)) as (mcp, qdrant):
+        qdrant.meta.update(MIXED)
+        result = await mcp.call("list_collections", {})
+    assert named_class(result) == "internal"
+    # The answer still says which class each collection has.
+    assert structured(result)["data_classes"] == {"a": "special", "b": "internal", "c": TOP}
+    Draft202012Validator(OPERATIONS["list_collections"].output_schema).validate(
+        structured(result)
+    )
+
+
+async def test_an_empty_listing_names_internal(mcp_client: Any) -> None:
+    async with mcp_client(["nobody"], {}, []) as (mcp, _):
+        result = await mcp.call("list_collections", {})
+    assert structured(result)["collections"] == []
+    assert named_class(result) == "internal"
+
+
+@pytest.mark.parametrize("data_class", ["public", "special", None])
+async def test_the_info_of_a_collection_names_internal(
+    mcp_client: Any, data_class: str | None
+) -> None:
+    async with mcp_client(["team"], _grants("c"), ["c"]) as (mcp, qdrant):
+        qdrant.meta["c"] = {"data_class": data_class} if data_class else None
+        result = await mcp.call("get_collection_info", {"collection": "c"})
+    assert named_class(result) == "internal"
+    assert structured(result)["data_class"] == (data_class or "internal")
+
+
+async def test_a_refused_description_names_no_class(mcp_client: Any) -> None:
+    async with mcp_client(["team"], _grants("a"), ["a", "c"]) as (mcp, _):
+        result = await mcp.call("get_collection_info", {"collection": "c"})
+    assert result["isError"] is True
+    assert KEY not in (result.get("_meta") or {})
+
+
+# --------------------------------------------------------------------------
 # Personal documents
 # --------------------------------------------------------------------------
 

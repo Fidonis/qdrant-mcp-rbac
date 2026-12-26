@@ -20,6 +20,9 @@ based on merged pull requests; this file mirrors the published releases.
   `search_my_collections` searched several, and `professional_secret` for a
   value off the scale. Where a collection has no stored class, the result names
   none.
+- `list_collections` and `get_collection_info` name `internal` in
+  `_meta["papaia/data_class"]`, whatever the classes of the collections: their
+  results describe collections and carry none of their content.
 
 ## [0.7.0] - 2026-12-23
 
