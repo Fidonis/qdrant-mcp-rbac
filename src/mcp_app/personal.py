@@ -30,6 +30,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from fastmcp.exceptions import ToolError
+from fastmcp.tools import ToolResult
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
@@ -44,7 +45,7 @@ from qdrant_client.models import (
     VectorParams,
 )
 
-from auth.data_class import collection_class
+from auth.data_class import collection_class, stored_class
 from auth.models import OIDCClaims
 from auth.personal import OWNER_FIELD, collection_for
 from config import Settings
@@ -53,6 +54,7 @@ from qdrant import meta as qmeta
 from . import documents as docs
 from . import extract
 from .fence import Fence
+from .result_class import named
 
 # Points of one document read at a time for an export.
 _PAGE = 256
@@ -80,10 +82,10 @@ class Hooks:
     require_admin: Callable[[], object]
     audit: Audit
     collection_ref: Callable[[str], dict[str, str] | None]
-    guard_class: Callable[[str, str], Awaitable[str]]
+    guard_class: Callable[[str, str], Awaitable[tuple[str, str | None]]]
     audited_read: Callable[
-        [str, str, str, Callable[[], Awaitable[tuple[dict[str, Any], int]]]],
-        Awaitable[dict[str, Any]],
+        [str, str, str, str | None, Callable[[], Awaitable[tuple[dict[str, Any], int]]]],
+        Awaitable[dict[str, Any] | ToolResult],
     ]
     fenced: Callable[[list[dict[str, Any]]], dict[str, Any]]
     acl_collection: str
@@ -162,7 +164,7 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
         document_id: str | None = None,
         title: str | None = None,
         metadata: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Add a document to your personal collection, which only you can read.
 
         Give either ``text`` (a note, or a file already converted to text) or
@@ -272,11 +274,13 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
             )
         await hooks.audit(operation, "write", "allowed", ref=hooks.collection_ref(name),
                           data_class=data_class, count=len(points))  # fmt: skip
-        return {"document_id": doc_id, "chunks": len(points), "data_class": data_class}
+        answer = {"document_id": doc_id, "chunks": len(points), "data_class": data_class}
+        # A collection made just now holds the class it was made with.
+        return named(answer, data_class if meta is None else stored_class(meta))
 
     async def list_personal_documents(
         limit: int = 100, offset: str | None = None
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """List the documents in your personal collection, one entry each:
         ``{document_id, title, metadata, chunks, added_at}``, with the
         collection's ``data_class``. Page with the returned ``next_offset``.
@@ -287,7 +291,7 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
         exists, _ = await _state(name)
         if not exists:
             return _empty_listing()
-        data_class = await hooks.guard_class(name, operation)
+        data_class, stored = await hooks.guard_class(name, operation)
 
         async def run() -> tuple[dict[str, Any], int]:
             async with hooks.service_client() as client:
@@ -303,9 +307,11 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
                       "data_class": data_class}  # fmt: skip
             return answer, len(listed)
 
-        return await hooks.audited_read(operation, name, data_class, run)
+        return await hooks.audited_read(operation, name, data_class, stored, run)
 
-    async def search_personal_documents(query: str, limit: int = 10) -> dict[str, Any]:
+    async def search_personal_documents(
+        query: str, limit: int = 10
+    ) -> dict[str, Any] | ToolResult:
         """Search your personal collection with a text query; only your own
         documents are searched. Hits are pieces of documents with their
         ``document_id``, ``title`` and ``text``.
@@ -318,7 +324,7 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
         exists, meta = await _state(name)
         if not exists:
             return {**hooks.fenced([]), "count": 0}
-        data_class = await hooks.guard_class(name, operation)
+        data_class, stored = await hooks.guard_class(name, operation)
         model = embedding_model(meta, settings)
         (vector,) = await docs.embed_texts(
             [query], url=settings.embedding_api_url, api_key=settings.embedding_api_key,
@@ -331,11 +337,11 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
             hits = [{key: hit[key] for key in ("id", "score", "payload")} for hit in found]
             return {**hooks.fenced(hits), "count": len(hits)}, len(hits)
 
-        return await hooks.audited_read(operation, name, data_class, run)
+        return await hooks.audited_read(operation, name, data_class, stored, run)
 
     async def export_personal_documents(
         limit: int = 20, offset: str | None = None
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Export the documents of your personal collection with their full
         text: ``{document_id, title, metadata, added_at, chunks, text}`` each,
         paged with ``next_offset``. The text is returned exactly as written,
@@ -344,7 +350,7 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
         sub = _owner()
         return await _export("export_personal_documents", sub, limit, offset)
 
-    async def delete_personal_document(document_id: str) -> dict[str, Any]:
+    async def delete_personal_document(document_id: str) -> dict[str, Any] | ToolResult:
         """Delete one document from your personal collection, every piece of
         it. Answers ``{deleted, points}``; an unknown id deletes nothing.
         """
@@ -365,11 +371,11 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
                 )
         await hooks.audit(operation, "delete", "allowed", ref=hooks.collection_ref(name),
                           data_class=_class(meta), count=found)  # fmt: skip
-        return {"deleted": found > 0, "points": found}
+        return named({"deleted": found > 0, "points": found}, stored_class(meta))
 
     async def export_personal_data(
         subject: str, limit: int = 20, offset: str | None = None
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """For a request of access by a person: the documents of the personal
         collection of ``subject`` (the token subject, ``sub``) with their full
         text, paged like ``export_personal_documents`` and likewise not fenced.
@@ -458,12 +464,12 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
 
     async def _export(
         operation: str, sub: str, limit: int, offset: str | None
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         name = collection_for(sub)
         exists, _ = await _state(name)
         if not exists:
             return _empty_listing()
-        data_class = await hooks.guard_class(name, operation)
+        data_class, stored = await hooks.guard_class(name, operation)
 
         async def run() -> tuple[dict[str, Any], int]:
             async with hooks.service_client() as client:
@@ -474,7 +480,7 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
                       "data_class": data_class}  # fmt: skip
             return answer, len(listed)
 
-        return await hooks.audited_read(operation, name, data_class, run)
+        return await hooks.audited_read(operation, name, data_class, stored, run)
 
     def _class(meta: dict[str, Any] | None) -> str:
         return collection_class(meta, default=settings.personal_data_class)

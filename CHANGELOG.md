@@ -24,6 +24,16 @@ based on merged pull requests; this file mirrors the published releases.
 - `phrase` for `search_collection_by_keyword`. A full-text index this server
   creates now supports phrases; one that exists is left as it is.
 - `list_documents` answers with `truncated`.
+- A result that carries content of a collection names its data class in
+  `_meta["papaia/data_class"]`: the searches, `scroll_collection`,
+  `read_document`, `outline_document`, `check_quotes`, `list_documents` and the
+  personal document tools. The class is the one stored with the collection, the highest one where
+  `search_my_collections` searched several, and `professional_secret` for a
+  value off the scale. Where a collection has no stored class, the result names
+  none.
+- `list_collections` and `get_collection_info` name `internal` in
+  `_meta["papaia/data_class"]`, whatever the classes of the collections: their
+  results describe collections and carry none of their content.
 
 ### Changed
 - `search_collection_by_text`, `search_my_collections` and

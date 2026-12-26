@@ -15,11 +15,13 @@ Both are values of the one data class scale of the platform
   ceiling (``RBAC_MAX_ROUTE_CLASS``) caps whatever a caller claims.
 
 Content of a collection reaches a caller only while the collection class is at
-most the route class.
+most the route class. A result that carries such content names the class stored
+with the collection, the highest one for content of several collections
+(:mod:`mcp_app.result_class`).
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from papaia_kit import data_classes
@@ -48,6 +50,16 @@ def class_ids() -> tuple[str, ...]:
     return data_classes.ids()
 
 
+def stored_class(meta: Mapping[str, Any] | None) -> str | None:
+    """The class a metadata entry names, ``None`` when it names none."""
+    if meta is None or meta.get(META_FIELD) is None:
+        return None
+    try:
+        return data_classes.parse(meta[META_FIELD]).id
+    except UnknownDataClassError:
+        return data_classes.highest().id
+
+
 def collection_class(
     meta: Mapping[str, Any] | None, *, default: str = DEFAULT_COLLECTION_CLASS
 ) -> str:
@@ -55,12 +67,22 @@ def collection_class(
 
     ``default`` is the class of a collection whose entry names none.
     """
-    if meta is None or META_FIELD not in meta or meta[META_FIELD] is None:
-        return default
-    try:
-        return data_classes.parse(meta[META_FIELD]).id
-    except UnknownDataClassError:
-        return data_classes.highest().id
+    return stored_class(meta) or default
+
+
+def highest_stored(classes: Iterable[str | None]) -> str | None:
+    """The highest of the stored classes of several collections.
+
+    ``None`` when one of them names no class, and when there is no collection:
+    then nothing can be said about the content as a whole.
+    """
+    highest: str | None = None
+    for value in classes:
+        if value is None:
+            return None
+        if highest is None or data_classes.exceeds(value, highest):
+            highest = value
+    return highest
 
 
 def route_class(header: str | None, *, default: str, ceiling: str) -> str:
