@@ -7,8 +7,9 @@ one is checked as ``internal`` by this server (:mod:`auth.data_class`), but its
 results name no class.
 
 The results that only describe collections (``list_collections``,
-``get_collection_info``) hold names, classes and counts, no content. They name
-the fixed class :data:`DESCRIPTION_CLASS`.
+``get_collection_info``) hold names, classes, counts and the collection
+configuration, nothing from the stored documents. They name the fixed class
+:data:`DESCRIPTION_CLASS`.
 """
 from __future__ import annotations
 
