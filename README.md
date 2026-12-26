@@ -516,7 +516,8 @@ The personal collection has the data class `PERSONAL_DATA_CLASS` (default
 `personal`), so the personal reads and `export_personal_data` need a route class
 of at least that class (`X-Papaia-Route-Class: personal`); below it they are
 refused with `class_exceeded` like every other read. `set_collection_class`
-refuses a personal collection.
+refuses a personal collection. The results of the personal tools name the class
+stored with the collection ([class of a result](#class-of-a-result)).
 ### Data classes
 
 Every collection has a data class of the platform's scale, from least to most
@@ -558,6 +559,29 @@ shape (`{scopes, as_of}`, rights only).
 `search_collection_by_text` sends the collection's class with the query to the
 embedding endpoint in the header `x-papaia-data-class`, so a model gateway can
 judge the call against the class of the embedding route.
+
+#### Class of a result
+
+A result that carries content of a collection names its data class in the
+`_meta` of the tool result, as `_meta["papaia/data_class"]`, so a client that
+keeps the content knows how to treat it. The searches (`search_collection`,
+`search_collection_by_text`, `search_collection_by_keyword`,
+`search_my_collections`), `scroll_collection`, `read_document`,
+`list_documents` and the personal document tools (`add_personal_document`,
+`list_personal_documents`, `search_personal_documents`,
+`export_personal_documents`, `delete_personal_document`,
+`export_personal_data`) do so.
+
+- The class is the one stored with the collection (`data_class` of its entry in
+  `_collection_meta`); a value that is not on the scale is named as
+  `professional_secret`.
+- A collection without a stored class is checked as described above, but its
+  results name no class.
+- `search_my_collections` names the highest class of the collections it searched
+  (the ones in `collections`), with or without a hit among them. If one of them
+  has no stored class, the result names none.
+- No other result names one, among them refused and failed calls and the
+  personal reads while there is no personal collection.
 
 ### Fenced results
 
@@ -664,6 +688,7 @@ src/                       # uv project: the FastMCP server
     client_effects.py      # effects released per calling client (azp)
     middleware.py          # ASGI auth middleware: OIDC → Qdrant JWT
     fence.py               # retrieved text fenced as data, control tokens removed
+    result_class.py        # data class a tool result names in _meta
     audit.py               # papaia.audit/1 rows through the kit's outbox writer
   kit.lock                 # the vendored papaia kit release and its SHA-256
   vendor/papaia-kit/       # its release wheel

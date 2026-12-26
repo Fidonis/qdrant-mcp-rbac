@@ -12,6 +12,15 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Notable changes are collected here until the next release is cut. -->
 
+### Added
+- A result that carries content of a collection names its data class in
+  `_meta["papaia/data_class"]`: the searches, `scroll_collection`,
+  `read_document`, `list_documents` and the personal document tools. The class
+  is the one stored with the collection, the highest one where
+  `search_my_collections` searched several, and `professional_secret` for a
+  value off the scale. Where a collection has no stored class, the result names
+  none.
+
 ## [0.7.0] - 2026-12-23
 
 A feature release, the first after 0.5.3; the version 0.6.0 was not released
