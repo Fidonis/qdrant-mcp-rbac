@@ -68,7 +68,7 @@ from .client_effects import client_effects_from_settings, make_gate
 from .fence import DESCRIPTION_NOTE, Fence
 from .middleware import STATE_CLAIMS, STATE_QDRANT_TOKEN
 from .operations import CLIENT_EFFECT_OF, OPERATIONS, declared_tool
-from .result_class import named
+from .result_class import DESCRIPTION_CLASS, named
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +136,7 @@ def register_tools(
 
     # -------------------------- data tools --------------------------
 
-    async def list_collections() -> dict[str, Any]:
+    async def list_collections() -> dict[str, Any] | ToolResult:
         """List Qdrant collections the caller has at least read access to.
 
         Internal system collections (ACL grants, embedding metadata) are
@@ -154,19 +154,21 @@ def register_tools(
             listed = sorted(
                 {rule.collection for rule in token.access_rules} - system_collections
             )
-        return {
+        answer = {
             "collections": listed,
             "data_classes": await _classes_of(listed),
             "route_class": _route_class(),
         }
+        return named(answer, DESCRIPTION_CLASS)
 
-    async def get_collection_info(collection: str) -> dict[str, Any]:
+    async def get_collection_info(collection: str) -> dict[str, Any] | ToolResult:
         """Return metadata for a single collection, with its data class. Requires
         read access."""
         token = await _require_read(collection, "get_collection_info")
         async with qdrant_client(qdrant_url, token.token) as client:
             info = await qcoll.get_info(client, collection=collection)
-        return {**info, "data_class": collection_class(await _read_meta(collection))}
+        answer = {**info, "data_class": collection_class(await _read_meta(collection))}
+        return named(answer, DESCRIPTION_CLASS)
 
     async def search_collection(
         collection: str,

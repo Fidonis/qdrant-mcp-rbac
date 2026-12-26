@@ -562,9 +562,10 @@ judge the call against the class of the embedding route.
 
 #### Class of a result
 
-A result that carries content of a collection names its data class in the
-`_meta` of the tool result, as `_meta["papaia/data_class"]`, so a client that
-keeps the content knows how to treat it. The searches (`search_collection`,
+A tool result can name its data class in its `_meta`, as
+`_meta["papaia/data_class"]`, so a client that keeps the result knows how to
+treat it. A result that carries content of a collection names the class of that
+content. The searches (`search_collection`,
 `search_collection_by_text`, `search_collection_by_keyword`,
 `search_my_collections`), `scroll_collection`, `read_document`,
 `list_documents` and the personal document tools (`add_personal_document`,
@@ -580,6 +581,10 @@ keeps the content knows how to treat it. The searches (`search_collection`,
 - `search_my_collections` names the highest class of the collections it searched
   (the ones in `collections`), with or without a hit among them. If one of them
   has no stored class, the result names none.
+- `list_collections` and `get_collection_info` describe collections and hand
+  over none of their content. Their results always name `internal`, whatever
+  the classes of the collections; the answer itself still says the class of
+  each.
 - No other result names one, among them refused and failed calls and the
   personal reads while there is no personal collection.
 
