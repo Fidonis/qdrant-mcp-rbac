@@ -62,6 +62,8 @@ SPARSE_MODEL = "qdrant/bm25"
 # (the one constant of auth.data_class, shared with the embedding requests).
 CLASS_HEADER = EMBEDDING_CLASS_HEADER
 SOURCE_FIELD = "source"
+# What names the document of a chunk in a personal collection.
+PERSONAL_SOURCE_FIELD = "document_id"
 CHUNK_INDEX_FIELD = "chunk_index"
 PAGE_FIELDS = ("page_start", "page_end")
 # Points fetched per scroll page while collecting the chunks of a document.
@@ -134,13 +136,15 @@ def fuse_ranked(lists: list[list[dict[str, Any]]], limit: int) -> list[dict[str,
 def limit_per_document(hits: list[dict[str, Any]], per_document: int) -> list[dict[str, Any]]:
     """The first ``per_document`` hits of every document, in the order given.
 
-    Without a ``source`` a hit counts as a document of its own.
+    A document is named by ``source``, one of a personal collection by
+    ``document_id``; a hit without it counts as a document of its own.
     """
     counts: dict[tuple[Any, Any], int] = {}
     kept: list[dict[str, Any]] = []
     for hit in hits:
         payload = hit.get("payload")
-        source = payload.get(SOURCE_FIELD) if isinstance(payload, dict) else None
+        field = PERSONAL_SOURCE_FIELD if hit.get("personal") else SOURCE_FIELD
+        source = payload.get(field) if isinstance(payload, dict) else None
         if isinstance(source, str):
             key = (hit.get("collection"), source)
             counts[key] = counts.get(key, 0) + 1
@@ -148,6 +152,21 @@ def limit_per_document(hits: list[dict[str, Any]], per_document: int) -> list[di
                 continue
         kept.append(hit)
     return kept
+
+
+def candidates_per_document(
+    hits: list[dict[str, Any]], per_document: int, depth: int
+) -> list[dict[str, Any]]:
+    """``depth`` hits for a reranker to choose from, in the order given.
+
+    ``per_document`` passages of every document come first, so that cutting to
+    ``depth`` costs no document its place; further passages, up to three per
+    document, take the room that is left.
+    """
+    first = {id(hit) for hit in limit_per_document(hits, per_document)}
+    usable = limit_per_document(hits, max(per_document, 3))
+    chosen = {id(hit) for hit in sorted(usable, key=lambda hit: id(hit) not in first)[:depth]}
+    return [hit for hit in usable if id(hit) in chosen]
 
 
 def spread_depth(limit: int) -> int:

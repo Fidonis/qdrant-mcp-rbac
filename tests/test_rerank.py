@@ -210,4 +210,37 @@ async def test_the_reranker_can_be_left_out_of_a_call(
         answer = structured(await mcp.call("search_collection_by_text", {
             "collection": "c", "query": "q", "limit": 2, "rerank": False}))
     assert [hit["id"] for hit in answer["results"]] == ["c0", "c1"]
-    assert endpoints.called("/rerank") == [] and "reranked" not in answer
+    assert endpoints.called("/rerank") == [] and answer["reranked"] is False
+
+
+def _many_documents(qdrant: FakeQdrant) -> None:
+    """Ten documents of three passages, those of one document ranked together."""
+
+    async def query_points(**kwargs: Any) -> Any:
+        qdrant._record("query_points", **kwargs)
+        hits = [(f"d{d}.md", i) for d in range(10) for i in range(3)]
+        return SimpleNamespace(points=[
+            SimpleNamespace(id=f"{source}{i}", score=1 - rank / 100,
+                            payload={"source": source, "text": f"{source}{i}"}, version=0)
+            for rank, (source, i) in enumerate(hits[: kwargs["limit"]])
+        ])
+
+    qdrant.query_points = query_points  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("error", [None, 500])
+@pytest.mark.parametrize("tool", ["search_collection_by_text", "search_my_collections"])
+async def test_no_document_loses_its_place_to_the_candidate_limit(
+    mcp_client: Any, endpoints: Endpoints, tool: str, error: int | None
+) -> None:
+    async with mcp_client([ADMIN_ROLE], collections=["c"], settings=ON) as (mcp, qdrant):
+        _many_documents(qdrant)
+        endpoints.install()
+        endpoints.rerank_error = error
+        args: dict[str, Any] = {"query": "q", "limit": 5, "max_per_document": 1}
+        if tool == "search_collection_by_text":
+            args["collection"] = "c"
+        answer = structured(await mcp.call(tool, args))
+    sources = {hit["payload"]["source"].splitlines()[-1] for hit in answer["results"]}
+    assert answer["count"] == 5 and len(sources) == 5
+    assert all(len(body["documents"]) <= 6 for _, body in endpoints.called("/rerank"))

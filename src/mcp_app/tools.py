@@ -257,12 +257,13 @@ def register_tools(
             if max_per_document is not None and use_reranker:
                 # More candidates than the reranker is set up for would only
                 # make it slow; the best of each document are enough.
-                hits = retrieval.limit_per_document(hits, max(max_per_document, 3))
-                hits = hits[: reranker.depth(limit)]
+                hits = retrieval.candidates_per_document(
+                    hits, max_per_document, reranker.depth(limit)
+                )
             extra: dict[str, Any] = {}
             if mode is not None:
                 extra["mode"] = "hybrid" if hybrid else "dense"
-            if rerank and not use_reranker:
+            if rerank is not None and not use_reranker:
                 extra["reranked"] = False
             if use_reranker:
                 reranked = await reranker.rerank(
@@ -456,27 +457,23 @@ def register_tools(
             redacting[name] = redact
             searched.append((name, data_class, stored))
 
-        if max_per_document is not None:
-            # The reranker chooses among a few passages of each document. A
-            # document belongs to one collection, so limiting every ranking
-            # limits the merged one.
-            choice = max(max_per_document, 3) if reranker.enabled else max_per_document
-            rankings = [retrieval.limit_per_document(r, choice) for r in rankings]
-
         extra: dict[str, Any] = {}
         merged: list[dict[str, Any]] | None = None
         if reranker.enabled:
             merged = await _rerank_by_class(
-                query, rankings, limit if max_per_document is None else reranker.candidates
+                query,
+                rankings,
+                limit if max_per_document is None else reranker.candidates,
+                max_per_document,
             )
             extra["reranked"] = merged is not None
-            if max_per_document is not None:
-                if merged is not None:
-                    merged = retrieval.limit_per_document(merged, max_per_document)[:limit]
-                else:
-                    rankings = [
-                        retrieval.limit_per_document(r, max_per_document) for r in rankings
-                    ]
+        if max_per_document is not None:
+            # A document belongs to one collection, so limiting every ranking
+            # limits the merged one.
+            if merged is None:
+                rankings = [retrieval.limit_per_document(r, max_per_document) for r in rankings]
+            else:
+                merged = retrieval.limit_per_document(merged, max_per_document)[:limit]
         if merged is None:
             merged = retrieval.fuse_ranked([r[:limit] for r in rankings], limit)
         merged = [
@@ -1251,7 +1248,10 @@ def register_tools(
             points.append((pid, text, payload))
         return points
     async def _rerank_by_class(
-        query: str, rankings: list[list[dict[str, Any]]], limit: int
+        query: str,
+        rankings: list[list[dict[str, Any]]],
+        limit: int,
+        per_document: int | None = None,
     ) -> list[dict[str, Any]] | None:
         """Rerank the candidates of several collections; ``None`` on any failure.
 
@@ -1260,8 +1260,11 @@ def register_tools(
         request carries text of a class above the one it names; the scores of
         one reranker are comparable across requests.
         """
+        pool = retrieval.fuse_ranked(rankings, sum(len(ranking) for ranking in rankings))
+        if per_document is not None:
+            pool = retrieval.candidates_per_document(pool, per_document, reranker.candidates)
         by_class: dict[str, list[dict[str, Any]]] = {}
-        for hit in retrieval.fuse_ranked(rankings, reranker.candidates):
+        for hit in pool[: reranker.candidates]:
             by_class.setdefault(hit["_class"], []).append(hit)
         reranked: list[dict[str, Any]] = []
         for data_class, hits in by_class.items():
