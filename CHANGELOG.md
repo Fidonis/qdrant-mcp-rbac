@@ -15,14 +15,17 @@ based on merged pull requests; this file mirrors the published releases.
 ### Added
 - `check_quotes`: whether quotations stand in a document word for word, with the
   chunk and the pages to cite. Compares text, asks no model and returns no text.
+  A number counts as a whole, and a quotation has at most ten parts around `...`.
 - `outline_document`: the headings of a document in order (payload field
-  `section`), to read a part with `read_document`.
+  `section`), to read a part with `read_document`. The headings are fenced like
+  other document text.
 - `max_per_document` for `search_collection_by_text` and
   `search_my_collections`, so a long document does not crowd out the others.
 - `mode` and `rerank` for `search_collection_by_text` choose how one call is
   searched; the answer names what was used.
 - `phrase` for `search_collection_by_keyword`. A full-text index this server
-  creates now supports phrases; one that exists is left as it is.
+  creates now supports phrases; one that exists is left as it is. A dropped one
+  is created again by the next phrase search of a caller with global manage.
 - `list_documents` answers with `truncated`.
 - A result that carries content of a collection names its data class in
   `_meta["papaia/data_class"]`: the searches, `scroll_collection`,

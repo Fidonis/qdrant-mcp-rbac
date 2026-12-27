@@ -598,7 +598,8 @@ over fenced:
 - Each request gets a random marker, named in the field `fence` of the answer
   (`{"marker": "retrieved-data-<32 hex digits>", "note": ...}`). The text fields
   of every hit (`RBAC_FENCE_FIELDS`, default `text`, `content`, `page_content`)
-  stand between the lines `<marker>` and `</marker>`.
+  stand between the lines `<marker>` and `</marker>`. `outline_document` wraps
+  the headings (`section`) the same way.
 - Every string of a returned payload, keys included, is cleaned first: chat
   template control
   tokens (`<|im_start|>`, `<|im_end|>`, `<|eot_id|>`, `<|start_header_id|>`, any
@@ -987,7 +988,8 @@ creates it. `phrase: true` finds the words side by side in this order only. That
 needs an index made for phrases (Qdrant 1.15 or later; an index created by this
 server from 0.8.0 on is); without one the call is refused with
 `phrase_not_supported` instead of an empty answer that reads like "not there".
-To get one, drop the payload index on the field and let it be created again.
+To get one, drop the payload index on the field; the next phrase search of a
+caller with global manage creates it again, without a restart.
 
 **How a text search is done** can be chosen per call, to compare the ways or to
 fit a question. `mode` (`hybrid` or `dense`) and `rerank` (`false` leaves the
@@ -997,7 +999,9 @@ stays `dense` and a server without a reranker does not rerank.
 `max_per_document`, there and in `search_my_collections`, limits the hits of one
 document: without it a long document can take every place. The server then looks
 at more candidates, so other documents move up; fewer hits than `limit` mean
-that there were not more documents among them.
+that there were not more documents among them. A reranker gets the allowed
+passages of every document first. With a reranker, `search_my_collections`
+answers at most `RERANK_CANDIDATES` hits.
 
 `scroll_collection` lists raw **points** (chunks) without a query. It pages
 through the collection via the `next_offset` cursor it returns (`null` on the
@@ -1023,14 +1027,18 @@ without `chunk_index` are not part of a paged read.
 field `section` the ingest writes: the heading path, the `chunk_index` it starts
 at, its number of chunks and its pages. A caller reads the part it needs with
 `read_document` and `offset` instead of the whole document. A document without
-recorded headings is one entry.
+recorded headings is one entry. The headings are fenced like other document
+text.
 
 `check_quotes` tells whether quotations stand in a document word for word, up to
 40 of 8 to 2000 characters per call. It compares text and asks no model. Case,
 white space, quotation marks, dashes and markdown emphasis may differ; words,
-numbers and their order may not. Words left out are marked with `...` or `[...]`,
-with at most 600 characters between the parts, and reported as `elided`. A
-quotation may cross the border of two chunks. The answer holds the status, the
+numbers and their order may not. A number counts as a whole: `5` is not found in
+`5,000`, `1.5`, `-5` or `5²`. Words left out are marked with `...` or `[...]`,
+with at most 600 characters between the parts, and reported as `elided`; a
+quotation of more than ten parts is refused (`invalid_input`). A quotation may
+cross the borders of chunks, and the heading repeated on the pieces of a long
+section does not stand in the way. The answer holds the status, the
 `chunk_index` and the pages, never text, and a chunk the caller may not read
 counts as absent: `not_found` does not say whether the words stand elsewhere in
 the document. Both tools look at the first 5000 chunks of a document and say so
