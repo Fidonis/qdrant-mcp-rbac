@@ -6,11 +6,11 @@
 # build of the tag at the commit below, copied unchanged (MIT). The test
 # tests/test_kit_lock.py checks that this file, the folder and uv.lock agree.
 # Check by hand with:
-#   shasum -a 256 src/vendor/papaia-kit/0.4.0/papaia_kit-0.4.0-py3-none-any.whl
+#   shasum -a 256 src/vendor/papaia-kit/0.6.0/papaia_kit-0.6.0-py3-none-any.whl
 
-version = "0.4.0"
-commit = "0327a36243ff414018b6253446c5c4c343dc2729"
+version = "0.6.0"
+commit = "a4323c74623e9545e0b014f4bb838183bb75cb4e"
 
 [[files]]
-path = "vendor/papaia-kit/0.4.0/papaia_kit-0.4.0-py3-none-any.whl"
-sha256 = "b303b52b9d0cb2f4fc4def2f4f2800a23052d6a0c710dff00981b714a5d6fc68"
+path = "vendor/papaia-kit/0.6.0/papaia_kit-0.6.0-py3-none-any.whl"
+sha256 = "183be0ffb13ba4c50b887849581d8ade1d00d1068fd4df0b9d6cce7688bf282b"
