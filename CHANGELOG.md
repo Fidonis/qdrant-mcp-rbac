@@ -42,6 +42,7 @@ based on merged pull requests; this file mirrors the published releases.
 - `search_collection_by_text`, `search_my_collections` and
   `search_collection_by_keyword` are operations of version 2: every new
   parameter is optional, calls without them are answered as before.
+- The server builds and checks with papaia-kit 0.6.0.
 
 ## [0.7.0] - 2026-12-23
 
