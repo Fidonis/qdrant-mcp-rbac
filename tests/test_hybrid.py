@@ -239,3 +239,31 @@ async def test_a_phrase_without_a_fitting_index_is_refused(
             "search_collection_by_keyword", {"collection": "c", "query": "a b", "phrase": True})
     assert error_text(result).startswith("phrase_not_supported")
     assert qdrant.called("scroll") == []
+
+
+async def test_a_dropped_full_text_index_is_made_again_for_a_phrase(
+    mcp_client: Any, endpoints: Endpoints
+) -> None:
+    def text_index(phrases: bool | None) -> Any:
+        return SimpleNamespace(
+            data_type=PayloadSchemaType.TEXT, params=SimpleNamespace(phrase_matching=phrases)
+        )
+
+    schema = {"text": text_index(None)}  # made before phrases were supported
+    async with mcp_client([ADMIN_ROLE], collections=["c"]) as (mcp, qdrant):
+        endpoints.install()
+
+        async def get_collection(collection_name: str) -> Any:
+            return SimpleNamespace(payload_schema=dict(schema))
+
+        async def create_payload_index(**kwargs: Any) -> Any:
+            qdrant._record("create_payload_index", **kwargs)
+            schema["text"] = text_index(True)
+
+        qdrant.get_collection = get_collection  # type: ignore[method-assign]
+        qdrant.create_payload_index = create_payload_index  # type: ignore[method-assign]
+        args = {"collection": "c", "query": "a b"}
+        structured(await mcp.call("search_collection_by_keyword", args))
+        schema.clear()  # dropped by the operator
+        structured(await mcp.call("search_collection_by_keyword", {**args, "phrase": True}))
+    assert len(qdrant.called("create_payload_index")) == 1

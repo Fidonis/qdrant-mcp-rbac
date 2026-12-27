@@ -535,6 +535,9 @@ def register_tools(
             if deny_all:
                 return {**_fenced([]), "count": 0, "next_offset": None}, 0
             if token.has_global_manage:
+                if phrase:
+                    # The index may have been dropped to have it made for phrases.
+                    text_indexed.discard(collection)
                 await _ensure_text_index(token, collection)
             if phrase:
                 await _require_phrases(collection)
@@ -620,7 +623,7 @@ def register_tools(
         async def run() -> tuple[dict[str, Any], int]:
             effective_filter, deny_all, _ = await _read_filter(token, collection, query_filter)
             if deny_all:
-                return {"documents": [], "count": 0}, 0
+                return {"documents": [], "count": 0, "truncated": False}, 0
             async with qdrant_client(qdrant_url, token.token) as client:
                 try:
                     hits = await qcoll.facet(

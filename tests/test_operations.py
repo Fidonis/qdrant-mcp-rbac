@@ -11,6 +11,7 @@ import httpx
 import pytest
 from conftest import ADMIN_ROLE, error_text, structured
 
+from auth.models import CollectionAccess, DocPolicy
 from mcp_app.operations import OPERATIONS
 
 DECLARATION = Path(__file__).resolve().parent.parent / "src" / "mcp_app" / "operations.json"
@@ -315,3 +316,11 @@ async def test_the_tools_of_04_answer(mcp_client: Any, monkeypatch: pytest.Monke
     assert (vector_query["query"], vector_query["limit"]) == ([0.1, 2.0], 5)
     assert text_query["query"] == [0.1, 0.2]
     assert qdrant.called("scroll")[0]["offset"] == 3
+
+
+async def test_a_list_of_nothing_says_that_it_is_complete(mcp_client: Any) -> None:
+    grants = {"team": [CollectionAccess(
+        collection="c", access="r", doc_policy=DocPolicy(default="deny"))]}
+    async with mcp_client(["team"], grants, ["c"]) as (mcp, _):
+        answer = structured(await mcp.call("list_documents", {"collection": "c"}))
+    assert answer == {"documents": [], "count": 0, "truncated": False}
