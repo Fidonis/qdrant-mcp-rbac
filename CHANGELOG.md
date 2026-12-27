@@ -13,16 +13,35 @@ based on merged pull requests; this file mirrors the published releases.
 <!-- Notable changes are collected here until the next release is cut. -->
 
 ### Added
+- `check_quotes`: whether quotations stand in a document word for word, with the
+  chunk and the pages to cite. Compares text, asks no model and returns no text.
+  A number counts as a whole, and a quotation has at most ten parts around `...`.
+- `outline_document`: the headings of a document in order (payload field
+  `section`), to read a part with `read_document`. The headings are fenced like
+  other document text.
+- `max_per_document` for `search_collection_by_text` and
+  `search_my_collections`, so a long document does not crowd out the others.
+- `mode` and `rerank` for `search_collection_by_text` choose how one call is
+  searched; the answer names what was used.
+- `phrase` for `search_collection_by_keyword`. A full-text index this server
+  creates now supports phrases; one that exists is left as it is. A dropped one
+  is created again by the next phrase search of a caller with global manage.
+- `list_documents` answers with `truncated`.
 - A result that carries content of a collection names its data class in
   `_meta["papaia/data_class"]`: the searches, `scroll_collection`,
-  `read_document`, `list_documents` and the personal document tools. The class
-  is the one stored with the collection, the highest one where
+  `read_document`, `outline_document`, `check_quotes`, `list_documents` and the
+  personal document tools. The class is the one stored with the collection, the highest one where
   `search_my_collections` searched several, and `professional_secret` for a
   value off the scale. Where a collection has no stored class, the result names
   none.
 - `list_collections` and `get_collection_info` name `internal` in
   `_meta["papaia/data_class"]`, whatever the classes of the collections: their
   results describe collections and carry none of their content.
+
+### Changed
+- `search_collection_by_text`, `search_my_collections` and
+  `search_collection_by_keyword` are operations of version 2: every new
+  parameter is optional, calls without them are answered as before.
 
 ## [0.7.0] - 2026-12-23
 

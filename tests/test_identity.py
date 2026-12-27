@@ -289,7 +289,7 @@ async def test_no_identity_returns_nothing_without_asking_qdrant(mcp_client: Any
         docs = structured(await mcp.call("list_documents", {"collection": "nc-team"}))
     assert search == {"results": [], "count": 0}
     assert scroll == {"results": [], "next_offset": None}
-    assert docs == {"documents": [], "count": 0}
+    assert docs == {"documents": [], "count": 0, "truncated": False}
     assert not qdrant.called("query_points") and not qdrant.called("scroll")
     assert not qdrant.called("facet")
 

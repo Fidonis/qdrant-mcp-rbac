@@ -42,6 +42,7 @@ qdrant-mcp-rbac/
 │   │   ├── audit_ref.py    # Reversible object ids of audit rows (grants, collections)
 │   │   ├── client_effects.py # Effects released per calling client (azp)
 │   │   ├── middleware.py   # ASGI auth middleware: validate token, derive JWT
+│   │   ├── quoting.py      # Quotations compared word for word, outline of a document
 │   │   ├── fence.py        # Retrieved text fenced as data, control tokens removed
 │   │   ├── result_class.py # Data class a tool result names in _meta
 │   │   └── audit.py        # papaia.audit/1 rows through the kit's outbox writer
@@ -239,6 +240,7 @@ uv run pytest -q
 | `tests/test_operations.py` | Declared operations: `tools/list` against `operations.json`, annotations, unchanged parameters, `invalid_input` refusals, every tool answering |
 | `tests/test_hybrid.py` | Hybrid query (rights filter on every prefetch), dense fallback, class header, keyword search, full-text index only for global manage |
 | `tests/test_my_collections.py` | `search_my_collections`: readable collections only, rights per collection, models, refusals, skips, rank fusion, the caller's own personal collection (owner filter, `personal` marker, skipped above the route class) |
+| `tests/test_quoting.py` | `check_quotes` and `outline_document`: what counts as the same words, elisions, chunk borders and gaps, rights and classes, no text in the answer |
 | `tests/test_result_class.py` | `_meta["papaia/data_class"]`: every read and personal tool with and without a stored class, off-scale values, the highest class over several collections, the fixed class of the collection descriptions |
 | `tests/test_read_document.py` | `read_document`: order, paging, refusal, rights in every filter; page citations on hits |
 | `tests/test_rerank.py` | Reranking: order, N candidates to K, class header per request, fallback on errors and bad answers, off by default |

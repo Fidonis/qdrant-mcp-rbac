@@ -12,6 +12,7 @@ Payload contract of the ingest (fields this module reads when present):
 * ``chunk_index``: position of the chunk in its document, from 0;
 * ``page_start`` / ``page_end``: first and last page of the chunk, counted from
   1, both inclusive, for paged formats such as PDF;
+* ``section``: the headings the chunk stands under, joined with `` > ``;
 * ``text``: the text of the chunk (``SEARCH_TEXT_FIELD``), matched by the
   keyword search.
 
@@ -61,6 +62,8 @@ SPARSE_MODEL = "qdrant/bm25"
 # (the one constant of auth.data_class, shared with the embedding requests).
 CLASS_HEADER = EMBEDDING_CLASS_HEADER
 SOURCE_FIELD = "source"
+# What names the document of a chunk in a personal collection.
+PERSONAL_SOURCE_FIELD = "document_id"
 CHUNK_INDEX_FIELD = "chunk_index"
 PAGE_FIELDS = ("page_start", "page_end")
 # Points fetched per scroll page while collecting the chunks of a document.
@@ -130,6 +133,48 @@ def fuse_ranked(lists: list[list[dict[str, Any]]], limit: int) -> list[dict[str,
     return [hit for _, _, hit in scored[:limit]]
 
 
+def limit_per_document(hits: list[dict[str, Any]], per_document: int) -> list[dict[str, Any]]:
+    """The first ``per_document`` hits of every document, in the order given.
+
+    A document is named by ``source``, one of a personal collection by
+    ``document_id``; a hit without it counts as a document of its own.
+    """
+    counts: dict[tuple[Any, Any], int] = {}
+    kept: list[dict[str, Any]] = []
+    for hit in hits:
+        payload = hit.get("payload")
+        field = PERSONAL_SOURCE_FIELD if hit.get("personal") else SOURCE_FIELD
+        source = payload.get(field) if isinstance(payload, dict) else None
+        if isinstance(source, str):
+            key = (hit.get("collection"), source)
+            counts[key] = counts.get(key, 0) + 1
+            if counts[key] > per_document:
+                continue
+        kept.append(hit)
+    return kept
+
+
+def candidates_per_document(
+    hits: list[dict[str, Any]], per_document: int, depth: int
+) -> list[dict[str, Any]]:
+    """``depth`` hits for a reranker to choose from, in the order given.
+
+    ``per_document`` passages of every document come first, so that cutting to
+    ``depth`` costs no document its place; further passages, up to three per
+    document, take the room that is left.
+    """
+    first = {id(hit) for hit in limit_per_document(hits, per_document)}
+    usable = limit_per_document(hits, max(per_document, 3))
+    chosen = {id(hit) for hit in sorted(usable, key=lambda hit: id(hit) not in first)[:depth]}
+    return [hit for hit in usable if id(hit) in chosen]
+
+
+def spread_depth(limit: int) -> int:
+    """Candidates to fetch when only some hits per document count: the best
+    ones often come from a single long document."""
+    return min(max(5 * limit, 50), 1000)
+
+
 def prefetch_depth(limit: int) -> int:
     """Candidates each ranking contributes to the fusion."""
     return min(max(2 * limit, 20), 1000)
@@ -190,13 +235,16 @@ async def keyword(
     limit: int,
     offset: str | int | None,
     query_filter: dict[str, Any] | None,
+    phrase: bool = False,
 ) -> tuple[list[dict[str, Any]], str | int | None]:
     """Points whose ``text_field`` matches ``text``, under ``query_filter``.
 
     With a full-text index on the field every word of ``text`` must occur in
-    it; without one Qdrant matches ``text`` as an exact substring.
+    it; without one Qdrant matches ``text`` as an exact substring. ``phrase``
+    asks for the words next to each other in this order.
     """
-    flt = _and({"key": text_field, "match": {"text": text}}, query_filter)
+    match = {"phrase": text} if phrase else {"text": text}
+    flt = _and({"key": text_field, "match": match}, query_filter)
     points, next_offset = await client.scroll(
         collection_name=collection,
         scroll_filter=Filter(**flt),
@@ -219,11 +267,21 @@ async def ensure_text_index(client: AsyncQdrantClient, collection: str, field: s
         collection_name=collection,
         field_name=field,
         field_schema=TextIndexParams(
-            type=TextIndexType.TEXT, tokenizer=TokenizerType.WORD, lowercase=True
+            type=TextIndexType.TEXT,
+            tokenizer=TokenizerType.WORD,
+            lowercase=True,
+            phrase_matching=True,
         ),
         wait=True,
     )
     return True
+
+
+async def supports_phrases(client: AsyncQdrantClient, collection: str, field: str) -> bool:
+    """Whether the full-text index on ``field`` was made for phrases."""
+    info = await client.get_collection(collection_name=collection)
+    schema = (getattr(info, "payload_schema", None) or {}).get(field)
+    return getattr(getattr(schema, "params", None), "phrase_matching", None) is True
 
 
 def _document_filter(
@@ -286,6 +344,39 @@ async def read_chunks(
     chunks.sort(key=lambda c: (_chunk_index(c), str(c["id"])))
     rest = await _count(client, collection, _document_filter(source, rights, gte=offset + limit))
     return [lift_pages(c) for c in chunks], total, (offset + limit if rest else None)
+
+
+async def document_chunks(
+    client: AsyncQdrantClient,
+    *,
+    collection: str,
+    source: str,
+    rights: dict[str, Any] | None,
+    fields: list[str],
+    max_chunks: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    """The readable chunks of a document in order, with only ``fields`` of their
+    payload; True as well when the document has more than ``max_chunks``."""
+    chunks: list[dict[str, Any]] = []
+    next_page: Any = None
+    while True:
+        points, next_page = await client.scroll(
+            collection_name=collection,
+            scroll_filter=Filter(**_document_filter(source, rights, gte=0, lt=max_chunks)),
+            limit=_SCROLL_PAGE,
+            offset=next_page,
+            with_payload=fields,
+            with_vectors=False,
+        )
+        chunks.extend({"id": p.id, "payload": p.payload} for p in points)
+        # The same source may come from more than one ingest run.
+        if next_page is None or len(chunks) >= 4 * max_chunks:
+            break
+    chunks.sort(key=lambda c: (_chunk_index(c), str(c["id"])))
+    more = next_page is not None or bool(
+        await _count(client, collection, _document_filter(source, rights, gte=max_chunks))
+    )
+    return chunks, more
 
 
 def _chunk_index(chunk: dict[str, Any]) -> int:

@@ -29,6 +29,8 @@ READS: list[tuple[str, dict[str, Any]]] = [
     ("scroll_collection", {"collection": "c"}),
     ("list_documents", {"collection": "c"}),
     ("read_document", {"collection": "c", "source": "a.md"}),
+    ("outline_document", {"collection": "c", "source": "a.md"}),
+    ("check_quotes", {"collection": "c", "source": "a.md", "quotes": ["the invoice is due"]}),
     ("search_my_collections", {"query": "invoice", "collections": ["c"]}),
 ]
 
