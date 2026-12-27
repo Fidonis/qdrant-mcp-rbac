@@ -7,26 +7,45 @@ and hands out positions, never the text around a quotation.
 
 What does not count as a difference: case, the kind of white space, quotation
 marks, dashes and hyphens, ligatures, soft hyphens, and markdown emphasis.
-Everything else does, numbers and negations above all. A quotation may leave
-words out with ``...`` or ``[...]``; its parts then have to follow each other
-closely, and the answer says that something was left out.
+Everything else does, numbers and negations above all: a number counts as a
+whole, so "5" does not stand in "5,000", "1.5", "-5" or "5²". A quotation may
+leave words out with ``...`` or ``[...]``; its parts then have to follow each
+other closely, and the answer says that something was left out.
 
-A quotation may cross the border of two chunks. Chunks overlap, so the part
-they share is recognised and not counted twice.
+A quotation may cross the borders of chunks. Chunks overlap, so the part they
+share is recognised and not counted twice, and neither is the heading the
+ingest repeats on every piece of a long section.
 """
 from __future__ import annotations
 
 import re
 import unicodedata
+from bisect import bisect_right
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 # The words a part of an elided quotation needs; fewer match almost anywhere.
 _MIN_PART_WORDS = 2
+# Parts of an elided quotation; every part adds to the work of looking it up.
+MAX_PARTS = 10
 # Characters that may be left out between two parts of a quotation.
 MAX_GAP = 600
 # Words two neighbouring chunks may share.
 _MAX_OVERLAP_WORDS = 400
+# Words the pieces of a section share at least, to be taken for such pieces.
+_MIN_REPEATED_WORDS = 5
+
+# An asterisk between numbers is a power or a product, not emphasis. With spaces
+# around it only within a line: at the start of one it is a list bullet.
+_POWER = re.compile(r"(?<=\d)\*\*(?=\d)")
+_PRODUCT = re.compile(r"(?<=\d)\*(?=\d)|(?<=\d[^\S\n])\*(?=[^\S\n]\d)")
+# Behind a digit, a superscript or a fraction: NFKC would make "10²" read "102".
+_RAISED = re.compile(
+    r"(?<=\d)(?=[\u00b2\u00b3\u00b9\u00bc-\u00be\u2070\u2074-\u207b\u2150-\u215e])"
+)
+# Characters that hold two digits together as one number.
+_JOINTS = ".,:/\u2044\u00d7"
 
 _ELISION = re.compile(r"\s*(?:\[\s*(?:\.{3}|…)\s*\]|\(\s*(?:\.{3}|…)\s*\)|\.{3,}|…)\s*")
 _QUOTES = dict.fromkeys(map(ord, "\"'`´“”„‟‘’‚‛«»‹›*"), None)
@@ -46,7 +65,9 @@ class Match:
 def normalise(text: str) -> str:
     """``text`` reduced to what has to agree between a quotation and its source."""
     # The elision character is resolved by NFKC, so it is split off before.
-    folded = unicodedata.normalize("NFKC", text.translate(_TABLE)).casefold()
+    marked = _PRODUCT.sub("\u00d7", _POWER.sub("^", text))
+    marked = _RAISED.sub("^", marked.translate(_TABLE))
+    folded = unicodedata.normalize("NFKC", marked).casefold()
     return " ".join(folded.translate(_TABLE).split())
 
 
@@ -63,19 +84,43 @@ def checkable(parts: list[str]) -> bool:
     return sum(len(part) for part in parts) >= 8
 
 
-def _joined(left: str, right: str) -> tuple[str, int]:
-    """Two neighbouring chunks as one text, and where the second one begins in it."""
-    a, b = left.split(), right.split()
-    for size in range(min(len(a), len(b), _MAX_OVERLAP_WORDS), 0, -1):
+def _overlap(before: list[str], after: list[str]) -> int:
+    """How many words ``after`` repeats from the end of ``before``."""
+    for size in range(min(len(before), len(after), _MAX_OVERLAP_WORDS), 0, -1):
         # The first word decides almost always; the slices are only cut when it fits.
-        if a[-size] == b[0] and a[-size:] == b[:size]:
-            start = len(" ".join(a[:-size])) + (1 if len(a) > size else 0)
-            return " ".join([*a, *b[size:]]), start
-    return f"{left} {right}", len(left) + 1
+        if before[-size] == after[0] and before[-size:] == after[:size]:
+            return size
+    return 0
+
+
+def _heading(text: str) -> str | None:
+    """The markdown heading a chunk begins with, if any."""
+    line = text.lstrip().split("\n", 1)[0].rstrip()
+    return line if line.startswith("#") else None
+
+
+def _inside_number(text: str, at: int) -> bool:
+    """Whether a cut at ``at`` would split a number: "1.5" is not "1" and "5"."""
+    left, right = text[at - 1], text[at]
+    if (right == "^" and left.isdigit()) or left == "^":
+        return True
+    if right in _JOINTS:
+        return left.isdigit() and text[at + 1 : at + 2].isdigit()
+    if not right.isdigit():
+        return False
+    if left in _JOINTS:
+        return at >= 2 and text[at - 2].isdigit()
+    # A minus sign belongs to its number; "covid-19" and "10-20" may be cut.
+    return left == "-" and (at < 2 or not text[at - 2].isalnum())
 
 
 def _is_border(text: str, at: int) -> bool:
-    return at <= 0 or at >= len(text) or not (text[at - 1].isalnum() and text[at].isalnum())
+    """Whether a quotation may begin or end at ``at``."""
+    if at <= 0 or at >= len(text):
+        return True
+    if text[at - 1].isalnum() and text[at].isalnum():
+        return False
+    return not _inside_number(text, at)
 
 
 def _find_words(text: str, part: str, start: int, end: int | None = None) -> int:
@@ -91,10 +136,16 @@ def _find_words(text: str, part: str, start: int, end: int | None = None) -> int
 
 def _span(text: str, parts: list[str]) -> tuple[int, int] | None:
     """First and last offset of the parts in order, at most MAX_GAP apart."""
+    # Where each part stands last: nothing that begins behind it can find it.
+    latest = [text.rfind(part) for part in parts]
+    if min(latest) < 0:
+        return None
     first = _find_words(text, parts[0], 0)
     while first >= 0:
         end = first + len(parts[0])
-        for part in parts[1:]:
+        for part, last in zip(parts[1:], latest[1:], strict=True):
+            if end > last:
+                return None
             at = _find_words(text, part, end, end + MAX_GAP + len(part))
             if at < 0:
                 break
@@ -110,30 +161,48 @@ class QuoteIndex:
 
     def __init__(self, chunks: list[tuple[int, str]]) -> None:
         """``chunks``: (chunk index, text) in document order."""
-        self._numbers = [number for number, _ in chunks]
+        self._chunks = chunks
         self._texts = [normalise(text) for _, text in chunks]
-        self._pairs: dict[int, tuple[str, int]] = {}
 
-    def _pair(self, i: int) -> tuple[str, int] | None:
-        """Chunk ``i`` and its successor; None when a chunk between them is missing."""
-        if i + 1 >= len(self._texts) or self._numbers[i + 1] != self._numbers[i] + 1:
-            return None
-        if i not in self._pairs:
-            self._pairs[i] = _joined(self._texts[i], self._texts[i + 1])
-        return self._pairs[i]
+    @cached_property
+    def _runs(self) -> list[tuple[int, str, list[int]]]:
+        """One text per run of chunks without a missing one between them: the
+        position of its first chunk, the text, and where each chunk ends in it."""
+        runs: list[tuple[int, list[str], list[int]]] = []
+        previous: list[str] = []
+        length = 0
+        for position, (number, raw) in enumerate(self._chunks):
+            if position == 0 or number != self._chunks[position - 1][0] + 1:
+                runs.append((position, [], []))
+                previous, length = [], 0
+            words = self._texts[position].split()
+            added = words[_overlap(previous, words) :]
+            heading = _heading(raw)
+            if previous and heading and heading == _heading(self._chunks[position - 1][1]):
+                body = normalise(raw.lstrip().removeprefix(heading)).split()
+                repeated = _overlap(previous, body)
+                # Without shared words these are two sections of the same name.
+                if repeated >= _MIN_REPEATED_WORDS:
+                    added = body[repeated:]
+            _, pieces, ends = runs[-1]
+            if added:
+                piece = " ".join(added)
+                length += len(piece) + (1 if pieces else 0)
+                pieces.append(piece)
+            ends.append(length)
+            previous = words
+        return [(first, " ".join(pieces), ends) for first, pieces, ends in runs]
 
     def find(self, parts: list[str]) -> Match | None:
+        # Each chunk on its own first, as a search hit shows it.
         for i, text in enumerate(self._texts):
             if _span(text, parts) is not None:
                 return Match(i, i)
-        for i in range(len(self._texts)):
-            pair = self._pair(i)
-            if pair is None:
-                continue
-            text, border = pair
+        for position, text, ends in self._runs:
             span = _span(text, parts)
             if span is not None:
-                return Match(i if span[0] < border else i + 1, i + 1)
+                first, last = (position + bisect_right(ends, offset) for offset in span)
+                return Match(first, last)
         return None
 
 

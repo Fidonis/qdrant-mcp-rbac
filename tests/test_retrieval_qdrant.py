@@ -227,10 +227,12 @@ async def test_quotes_and_outline_stop_at_what_the_person_may_read(
         "status": "found", "chunk_index": 2, "page_start": 2, "page_end": 3}
     # Chunk 2 is alice's only: bob learns nothing about it, not even that it exists.
     assert [r["status"] for r in bob["results"]] == ["not_found", "found", "not_found"]
-    assert [(e["payload"]["section"], e["chunks"]) for e in alice_outline["results"]] == [
-        ("AGB", 2), ("AGB > Ware", 2)]
-    assert [(e["payload"]["section"], e["chunks"]) for e in bob_outline["results"]] == [
-        ("AGB", 2), ("AGB > Ware", 1)]
+    def headings(outline: dict[str, Any]) -> list[tuple[str, int]]:
+        # Line 1 of a fenced heading is the heading itself.
+        return [(e["payload"]["section"].splitlines()[1], e["chunks"]) for e in outline["results"]]
+
+    assert headings(alice_outline) == [("AGB", 2), ("AGB > Ware", 2)]
+    assert headings(bob_outline) == [("AGB", 2), ("AGB > Ware", 1)]
 
 
 async def test_a_phrase_needs_the_words_side_by_side(monkeypatch: pytest.MonkeyPatch) -> None:

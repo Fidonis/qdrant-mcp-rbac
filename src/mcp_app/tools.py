@@ -742,7 +742,8 @@ def register_tools(
             )  # fmt: skip
             entries = quoting.outline(_redacted(chunks, redact), retrieval.PAGE_FIELDS)
             answer = {
-                **_fenced(entries),
+                # A heading is document text, and the only text an outline has.
+                **_fenced(entries, also=("section",)),
                 "count": len(entries),
                 "total_chunks": len(chunks),
                 "truncated": truncated,
@@ -761,15 +762,22 @@ def register_tools(
         order: ``status`` ``found``, ``not_found`` or ``too_short``; for a found
         one the ``chunk_index`` and, where recorded, the pages to cite. Case,
         white space, quotation marks and dashes may differ; words, numbers and
-        their order may not. Words left out with ``...`` are accepted and
-        reported as ``elided``. ``not_found`` means not in the part of the document you may
-        read; correct the quotation or leave it out. ``complete: false`` says that a very
-        long document was only checked in part. Requires read access.
+        their order may not, and a number counts whole. Words left out with
+        ``...`` are accepted and reported as ``elided``, at most ten parts to a
+        quotation. ``not_found`` means not in the part of the document you may
+        read; correct the quotation or leave it out. ``complete: false`` says that
+        a very long document was only checked in part. Requires read access.
         """
         token = await _require_read(collection, "check_quotes")
         data_class, stored = await _guard_class(collection, "check_quotes")
 
         async def run() -> tuple[dict[str, Any], int]:
+            for number, quote in enumerate(quotes):
+                if len(quoting.parts_of(quote)) > quoting.MAX_PARTS:
+                    raise ToolError(
+                        f"invalid_input: quotes.{number}: more than {quoting.MAX_PARTS} "
+                        "parts separated by '...'"
+                    )
             chunks, truncated, _ = await _whole_document(
                 token, collection, source,
                 [retrieval.CHUNK_INDEX_FIELD, *retrieval.PAGE_FIELDS, text_field],
@@ -1608,11 +1616,14 @@ def register_tools(
         await _audit(operation, "read", "allowed", ref=ref, data_class=data_class, count=count)
         return named(answer, stored)
 
-    def _fenced(results: list[dict[str, Any]]) -> dict[str, Any]:
-        """``{results}`` with every hit fenced, and the marker in ``fence``."""
+    def _fenced(
+        results: list[dict[str, Any]], also: tuple[str, ...] = ()
+    ) -> dict[str, Any]:
+        """``{results}`` with every hit fenced, and the marker in ``fence``;
+        ``also`` names further payload fields to wrap."""
         if not fence_on:
             return {"results": results}
-        fence = Fence(fence_fields)
+        fence = Fence([*fence_fields, *also])
         return {"results": fence.hits(results), "fence": fence.describe()}
 
     def _identity_applies(token: QdrantToken, collection: str) -> bool:
