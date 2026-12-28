@@ -16,6 +16,8 @@ based on merged pull requests; this file mirrors the published releases.
 - `check_quotes`: whether quotations stand in a document word for word, with the
   chunk and the pages to cite. Compares text, asks no model and returns no text.
   A number counts as a whole, and a quotation has at most ten parts around `...`.
+  The work and the text of one call are limited; quotations it does not reach are
+  answered `not_checked`, with `complete: false`.
 - `outline_document`: the headings of a document in order (payload field
   `section`), to read a part with `read_document`. The headings are fenced like
   other document text.

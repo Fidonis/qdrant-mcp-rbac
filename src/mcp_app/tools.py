@@ -759,14 +759,20 @@ def register_tools(
 
         Use it before you hand a quotation on. ``source`` names the document as
         search hits do. ``results`` answers for each quotation, in the asked
-        order: ``status`` ``found``, ``not_found`` or ``too_short``; for a found
-        one the ``chunk_index`` and, where recorded, the pages to cite. Case,
-        white space, quotation marks and dashes may differ; words, numbers and
-        their order may not, and a number counts whole. Words left out with
+        order: ``status`` ``found``, ``not_found``, ``too_short`` or
+        ``not_checked``; for a found one the ``chunk_index`` and, where recorded,
+        the pages to cite. Case, white space, quotation marks and dashes may
+        differ; words, numbers and their order may not, and a number counts
+        whole. Words left out with
         ``...`` are accepted and reported as ``elided``, at most ten parts to a
         quotation. ``not_found`` means not in the part of the document you may
-        read; correct the quotation or leave it out. ``complete: false`` says that
-        a very long document was only checked in part. Requires read access.
+        read; correct the quotation or leave it out. ``not_checked`` says nothing
+        about the quotation: the work of one call was used up before, or the
+        document has more text than one call compares; ask again with fewer or
+        longer quotations, or read the place with ``read_document``.
+        ``complete: false`` says that a document of very many chunks was only
+        checked in part, or that a quotation is ``not_checked``.
+        Requires read access.
         """
         token = await _require_read(collection, "check_quotes")
         data_class, stored = await _guard_class(collection, "check_quotes")
@@ -784,8 +790,10 @@ def register_tools(
             )  # fmt: skip
             # Comparing is pure computation over up to a few megabytes.
             results = await asyncio.to_thread(quoting.check, chunks, quotes, text_field)
-            found = sum(1 for result in results if result["status"] == "found")
-            return {"results": results, "found": found, "complete": not truncated}, found
+            statuses = [result["status"] for result in results]
+            found = statuses.count("found")
+            complete = not truncated and "not_checked" not in statuses
+            return {"results": results, "found": found, "complete": complete}, found
 
         return await _audited_read("check_quotes", collection, data_class, stored, run)
 
