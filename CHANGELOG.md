@@ -12,10 +12,18 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Notable changes are collected here until the next release is cut. -->
 
+## [0.8.0] - 2026-12-29
+
+A feature release. Grants, the ACL, the collections and every setting of 0.7.0
+are used as they are, and there is no new setting. A client that checks the
+declared operations sees two new ones and three in version 2.
+
 ### Added
 - `check_quotes`: whether quotations stand in a document word for word, with the
   chunk and the pages to cite. Compares text, asks no model and returns no text.
   A number counts as a whole, and a quotation has at most ten parts around `...`.
+  The work and the text of one call are limited; quotations it does not reach are
+  answered `not_checked`, with `complete: false`.
 - `outline_document`: the headings of a document in order (payload field
   `section`), to read a part with `read_document`. The headings are fenced like
   other document text.
@@ -30,10 +38,10 @@ based on merged pull requests; this file mirrors the published releases.
 - A result that carries content of a collection names its data class in
   `_meta["papaia/data_class"]`: the searches, `scroll_collection`,
   `read_document`, `outline_document`, `check_quotes`, `list_documents` and the
-  personal document tools. The class is the one stored with the collection, the highest one where
-  `search_my_collections` searched several, and `professional_secret` for a
-  value off the scale. Where a collection has no stored class, the result names
-  none.
+  personal document tools. The class is the one stored with the collection, the
+  highest one where `search_my_collections` searched several, and
+  `professional_secret` for a value off the scale. Where a collection has no
+  stored class, the result names none.
 - `list_collections` and `get_collection_info` name `internal` in
   `_meta["papaia/data_class"]`, whatever the classes of the collections: their
   results describe collections and carry none of their content.
@@ -350,7 +358,8 @@ search (on by default, only for collections with the sparse vector
   LLM to use `list_documents` for inventory questions and forbids fabricating
   document names
 
-[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.7.0...main
+[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.8.0...main
+[0.8.0]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.3...v0.7.0
 [0.5.3]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.1...v0.5.2

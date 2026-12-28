@@ -1044,6 +1044,14 @@ counts as absent: `not_found` does not say whether the words stand elsewhere in
 the document. Both tools look at the first 5000 chunks of a document and say so
 (`truncated`, `complete: false`) when it has more.
 
+The quotations of one `check_quotes` call share a fixed amount of work, far more
+than an ordinary document needs. The work is counted, not timed, so the same call
+gets the same answer every time. The quotation at which it is used up and those
+behind it are answered `not_checked`, and `complete` is `false`. `not_checked`
+says nothing about the quotation: ask again with fewer or longer ones. The
+results before it stand. One call compares the first 16 million characters of a
+document; a quotation that does not stand in them is `not_checked` as well.
+
 **Page citations.** Where the ingest records the pages of a chunk in the payload
 fields `page_start` and `page_end` (counted from 1, both inclusive), the hits of the text searches
 and the chunks of `read_document` carry them on the top level of the hit as well,

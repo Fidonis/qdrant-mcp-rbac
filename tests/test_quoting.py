@@ -1,8 +1,11 @@
 """check_quotes and outline_document: comparing words, and the tools over MCP."""
 from __future__ import annotations
 
+import random
+from itertools import groupby
 from types import SimpleNamespace
 from typing import Any
+from unicodedata import combining, normalize
 
 import pytest
 from conftest import ADMIN_ROLE, FakeQdrant, error_text, structured
@@ -170,6 +173,165 @@ def test_a_document_ingested_twice_is_compared_once() -> None:
     assert result["chunk_index"] == 1
 
 
+def test_parts_follow_each_other_within_a_chunk_or_a_run() -> None:
+    """The parts of a quotation do not reach over a chunk that is missing."""
+    chunks = _chunks(["Anfang des Textes", "fehlt", "Ende des Textes", "ganz am Schluss"])
+    del chunks[1]
+    apart, close = quoting.check(
+        chunks, ["Anfang des ... Ende des", "Ende des ... am Schluss"], "text")
+    assert apart["status"] == "not_found"
+    assert close["status"] == "found" and (close["page_start"], close["page_end"]) == (3, 4)
+
+
+@pytest.mark.parametrize("text", ["Die Fläche beträgt 10^", "Die Fläche beträgt 10."])
+def test_a_chunk_ends_where_its_text_ends(text: str) -> None:
+    chunks = _chunks([text, "2 weitere Angaben folgen"])
+    assert quoting.check(chunks, [text], "text")[0]["status"] == "found"
+
+
+def test_white_space_around_an_elision_does_not_count() -> None:
+    parts = quoting.parts_of(f"zwei Jahre{' ' * 900}[...]\n\t ab Lieferung … Mängel sind")
+    assert parts == ["zwei jahre", "ab lieferung", "mängel sind"]
+
+
+# A document that repeats itself, and a quotation whose parts never come close.
+REPETITIVE = ["der und der und " * 60] * 50 + ["ganz am Ende"]
+APART = "der und der ... am Ende"
+
+
+def test_what_the_work_does_not_reach_is_not_checked() -> None:
+    quotes = ["und der und der", "ganz am Anfang", APART, "der ... die", "ganz am Ende"]
+    results = quoting.check(_chunks(REPETITIVE), quotes, "text", quoting.Work(1_000))
+    assert [r["status"] for r in results] == [
+        "found", "not_found", "not_checked", "too_short", "not_checked"
+    ]
+    assert results[0]["chunk_index"] == 0
+    assert results[2] == {"status": "not_checked"}
+
+
+def test_enough_work_gives_the_answer() -> None:
+    work = quoting.Work(quoting.MAX_WORK)
+    results = quoting.check(_chunks(REPETITIVE), [APART, "ganz am Ende"], "text", work)
+    # The last piece of the repetitive part and the end are neighbours.
+    assert [r["status"] for r in results] == ["found", "found"]
+    assert 1_000 < work.units < quoting.MAX_WORK
+
+
+def test_the_answer_depends_on_the_work_and_nothing_else() -> None:
+    def asked() -> tuple[list[dict[str, Any]], int]:
+        work = quoting.Work(5_000)
+        return quoting.check(_chunks(REPETITIVE), [APART] * 5, "text", work), work.units
+
+    assert asked() == asked()
+
+
+def test_the_work_of_one_call_is_limited() -> None:
+    texts = ["a " * 500] * 5_000
+    quotes = ["a a a a ... b b b b"] * 20 + ["a a a a ... " * 9 + "b b b b"] * 20
+    work = quoting.Work(quoting.MAX_WORK)
+    results = quoting.check(_chunks([*texts, "b b b b"]), quotes, "text", work)
+    assert {r["status"] for r in results} == {"not_checked"}
+    # What is counted last may go over the limit by one scan of the document.
+    assert quoting.MAX_WORK <= work.units <= quoting.MAX_WORK + 1_000
+
+
+def test_an_ordinary_long_document_stays_far_below_the_limit() -> None:
+    common = ["der", "die", "und", "in", "den", "von", "zu", "das"]
+    body = [common[i % 8] if i % 3 else f"wort{i * 7919 % 20_011}" for i in range(500_000)]
+    texts = [" ".join(body[i : i + 110]) for i in range(0, 499_900, 100)]
+    quotes = [" ".join(body[i : i + 12]) for i in range(0, 480_000, 16_000)]
+    quotes += ["das der und ... kommt nicht vor", "dieser Satz steht nirgends"] * 5
+    work = quoting.Work(quoting.MAX_WORK)
+    results = quoting.check(_chunks(texts), quotes, "text", work)
+    assert [r["status"] for r in results] == ["found"] * 30 + ["not_found"] * 10
+    assert work.units < quoting.MAX_WORK // 10
+
+
+def test_what_is_behind_the_text_of_one_call_is_not_checked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    texts = ["das erste Stück", "das zweite Stück", "das dritte Stück", "das vierte Stück"]
+    quotes = ["das erste Stück", "erste ... zweite Stück", "das dritte Stück", "kein Stück", "das"]
+    assert [r["status"] for r in quoting.check(_chunks(texts), quotes, "text")] == [
+        "found", "too_short", "found", "not_found", "too_short"
+    ]
+    monkeypatch.setattr(quoting, "MAX_TEXT", len(texts[0]) + len(texts[1]))
+    assert [r["status"] for r in quoting.check(_chunks(texts), quotes, "text")] == [
+        "found", "too_short", "not_checked", "not_checked", "too_short"
+    ]
+
+
+def test_text_counts_as_long_as_it_is_normalised(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(quoting, "MAX_TEXT", 1_000)
+    # One character that stands for a phrase of 18.
+    chunks = _chunks(["ein kurzes Stück", "\ufdfa" * 100, "noch ein kurzes Stück"])
+    results = quoting.check(chunks, ["ein kurzes", "noch ein kurzes"], "text")
+    assert [r["status"] for r in results] == ["found", "not_checked"]
+
+
+@pytest.mark.parametrize(("word", "times"), [("\ufdfa", 150_000), ("wort ", 600_000)])
+def test_a_chunk_that_is_too_long_is_not_normalised(
+    monkeypatch: pytest.MonkeyPatch, word: str, times: int
+) -> None:
+    monkeypatch.setattr(quoting, "MAX_TEXT", 2_000_000)
+    lengths: list[int] = []
+    normalise = quoting.normalise
+
+    def seen(text: str) -> str:
+        lengths.append(len(text))
+        return normalise(text)
+
+    monkeypatch.setattr(quoting, "normalise", seen)
+    results = quoting.check(_chunks([word * times]), ["steht nicht darin"], "text")
+    assert results == [{"status": "not_checked"}]
+    assert max(lengths) < 100
+
+
+def test_combining_marks_are_put_in_order_a_few_at_a_time() -> None:
+    marks = "\u0301\u0316" * 500
+    longest = max(len(list(run)) for is_mark, run in groupby(
+        quoting.normalise(f"a{marks} b"), lambda char: bool(combining(char))) if is_mark)
+    assert longest <= 31
+    assert _one(f"das Wort a{marks} b", f"wort a{marks} b") == "found"
+
+
+@pytest.mark.parametrize("marks", ["\u0301", "\u0323\u0307", "\u0301\u0316" * 15, "\u0f73" * 15])
+def test_marks_as_writing_has_them_are_only_normalised(marks: str) -> None:
+    assert quoting.normalise(f"a{marks}") == normalize("NFKC", f"a{marks}")
+
+
+def test_a_row_of_other_symbols_stays_as_it_is() -> None:
+    assert quoting.normalise("→" * 100) == "→" * 100
+
+
+class _Word(str):
+    """A word that counts how often it is compared."""
+
+    compared = 0
+    __hash__ = str.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        _Word.compared += 1
+        return str.__eq__(self, other)
+
+
+def test_shared_words_are_found_with_few_comparisons() -> None:
+    before = [_Word("ab") for _ in range(400)]
+    after = [_Word("ab") for _ in range(200)] + [_Word("b")] + [_Word("ab") for _ in range(400)]
+    _Word.compared = 0
+    assert quoting._overlap(before, after) == 200
+    assert _Word.compared < 5 * 400
+
+
+def test_shared_words_are_the_most_there_are() -> None:
+    rnd = random.Random(7)
+    for _ in range(3_000):
+        before = rnd.choices("ab", weights=[9, 1], k=rnd.randrange(60))
+        after = rnd.choices("ab", weights=[9, 1], k=rnd.randrange(1, 60))
+        sizes = [n for n in range(1, 60) if n <= len(before) and before[-n:] == after[:n]]
+        assert quoting._overlap(before, after) == max(sizes, default=0)
+
+
 def test_outline_groups_the_chunks_of_a_section() -> None:
     chunks = [
         {"payload": {"chunk_index": i, "section": s, "page_start": p, "page_end": p}}
@@ -214,6 +376,25 @@ async def test_the_answer_holds_positions_and_no_text(mcp_client: Any) -> None:
         ],
         "found": 1,
         "complete": True,
+    }
+
+
+async def test_an_answer_with_unchecked_quotations_is_not_complete(
+    mcp_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(quoting, "MAX_WORK", 1_000)
+    async with mcp_client([ADMIN_ROLE], collections=["c"]) as (mcp, qdrant):
+        _serve(qdrant, _chunks(REPETITIVE))
+        answer = structured(await mcp.call("check_quotes", {
+            **ARGS, "quotes": ["ganz am Ende", APART, "ganz am Ende"]}))
+    assert answer == {
+        "results": [
+            {"status": "found", "chunk_index": 50, "page_start": 51, "page_end": 51},
+            {"status": "not_checked"},
+            {"status": "not_checked"},
+        ],
+        "found": 1,
+        "complete": False,
     }
 
 
