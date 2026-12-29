@@ -292,8 +292,8 @@ async def test_export_and_erase_by_subject_need_global_manage_and_are_audited() 
     again = await _tool(_hooks(PersonalQdrant([]), rows, admin=True),
                         "erase_personal_data")(subject="someone-else")
     assert exported["documents"][0]["text"] == "alpha beta"
-    assert erased == {"erased": True, "points": 3}
-    assert again == {"erased": False, "points": 0}
+    assert erased.structured_content == {"erased": True, "points": 3}
+    assert again.structured_content == {"erased": False, "points": 0}
     assert [(r["operation"], r["effect"], r["result"]) for r in rows if "effect" in r] == [
         ("export_personal_data", "read", "allowed"),
         ("erase_personal_data", "delete", "allowed"),

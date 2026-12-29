@@ -800,7 +800,7 @@ def register_tools(
     async def upsert_points(
         collection: str,
         points: list[dict[str, Any]],
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Insert or update points. Requires read-write access.
 
         Each point must contain ``id``, ``vector``, and optionally ``payload``.
@@ -817,25 +817,27 @@ def register_tools(
         token = await _require_write(collection, "upsert_points")
         await _refuse_identity_write(token, collection, "upsert_points")
         async with qdrant_client(qdrant_url, token.token) as client:
-            return await qcoll.upsert(client, collection=collection, points=structs)
+            answer = await qcoll.upsert(client, collection=collection, points=structs)
+        return named(answer, DESCRIPTION_CLASS)
 
     async def delete_points(
         collection: str,
         point_ids: list[str | int],
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Delete points by id. Requires read-write access."""
         await _refuse_system_write(collection, "delete_points", "delete")
         token = await _require_write(collection, "delete_points", "delete")
         await _refuse_identity_write(token, collection, "delete_points", "delete")
         async with qdrant_client(qdrant_url, token.token) as client:
-            return await qcoll.delete(
+            answer = await qcoll.delete(
                 client, collection=collection, point_ids=point_ids
             )
+        return named(answer, DESCRIPTION_CLASS)
 
     async def upsert_documents(
         collection: str,
         documents: list[dict[str, Any]],
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Insert or update documents given as text; the server embeds them.
 
         Each document is ``{id, text, payload?}`` and becomes one point with
@@ -891,7 +893,9 @@ def register_tools(
             answer = await qcoll.upsert(client, collection=collection, points=structs)
         await _audit(operation, "write", "allowed", ref=_collection_ref(collection),
                      data_class=data_class, count=len(structs))  # fmt: skip
-        return {**answer, "count": len(structs), "data_class": data_class}
+        return named(
+            {**answer, "count": len(structs), "data_class": data_class}, DESCRIPTION_CLASS
+        )
 
     # --------------------------- ACL tools --------------------------
 
@@ -942,7 +946,7 @@ def register_tools(
         collection: str,
         access: QdrantAccessLevel,
         doc_policy: DocPolicy | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Grant ``role`` the given ``access`` on ``collection``. Admin only.
 
         ``role`` names the holder of the grant:
@@ -1066,9 +1070,12 @@ def register_tools(
             access,
         )
         await _audit("grant_access", "write", "allowed", ref=_grant_ref(role, collection))
-        return {"granted": {**entry.model_dump(), "holder_type": kind}}
+        # The grant as the caller sent it; nothing is read from the collection.
+        return named(
+            {"granted": {**entry.model_dump(), "holder_type": kind}}, DESCRIPTION_CLASS
+        )
 
-    async def revoke_access(role: str, collection: str) -> dict[str, Any]:
+    async def revoke_access(role: str, collection: str) -> dict[str, Any] | ToolResult:
         """Revoke a grant for ``(role, collection)``. Admin only.
 
         ``role`` is the holder exactly as granted: a role name,
@@ -1092,7 +1099,7 @@ def register_tools(
                 )
             except UnexpectedResponse as exc:
                 if exc.status_code == 404:
-                    return {"removed": False}
+                    return named({"removed": False}, DESCRIPTION_CLASS)
                 raise
         await resolver.invalidate()
         claims = _require_claims()
@@ -1103,9 +1110,11 @@ def register_tools(
             collection,
         )
         await _audit("revoke_access", "delete", "allowed", ref=_grant_ref(role, collection))
-        return {"removed": True}
+        return named({"removed": True}, DESCRIPTION_CLASS)
 
-    async def set_collection_class(collection: str, data_class: str) -> dict[str, Any]:
+    async def set_collection_class(
+        collection: str, data_class: str
+    ) -> dict[str, Any] | ToolResult:
         """Set the data class of ``collection``. Admin only.
 
         The class is stored as ``data_class`` in the collection's entry of the
@@ -1156,13 +1165,16 @@ def register_tools(
             ref=_collection_ref(collection),
             data_class=data_class,
         )
-        return {"collection": collection, "data_class": data_class, "previous": previous}
+        return named(
+            {"collection": collection, "data_class": data_class, "previous": previous},
+            DESCRIPTION_CLASS,
+        )
 
-    async def refresh_acl() -> dict[str, Any]:
+    async def refresh_acl() -> dict[str, Any] | ToolResult:
         """Force a reload of the in-memory ACL cache. Admin only."""
         await _require_admin_audited("refresh_acl", "read", None, None)
         await resolver.invalidate()
-        return {"status": "invalidated"}
+        return named({"status": "invalidated"}, DESCRIPTION_CLASS)
 
     # ------------- standard operations: the caller's own rights -------------
 

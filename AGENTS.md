@@ -241,7 +241,7 @@ uv run pytest -q
 | `tests/test_hybrid.py` | Hybrid query (rights filter on every prefetch), dense fallback, class header, keyword search, full-text index only for global manage |
 | `tests/test_my_collections.py` | `search_my_collections`: readable collections only, rights per collection, models, refusals, skips, rank fusion, the caller's own personal collection (owner filter, `personal` marker, skipped above the route class) |
 | `tests/test_quoting.py` | `check_quotes` and `outline_document`: what counts as the same words, elisions, chunk borders and gaps, the limited work of one call, rights and classes, no text in the answer |
-| `tests/test_result_class.py` | `_meta["papaia/data_class"]`: every read and personal tool with and without a stored class, off-scale values, the highest class over several collections, the fixed class of the collection descriptions |
+| `tests/test_result_class.py` | `_meta["papaia/data_class"]`: every read and personal tool with and without a stored class, off-scale values, the highest class over several collections, the fixed class of the collection descriptions and of the answers to a change, every other tool on a list with its reason |
 | `tests/test_read_document.py` | `read_document`: order, paging, refusal, rights in every filter; page citations on hits |
 | `tests/test_rerank.py` | Reranking: order, N candidates to K, class header per request, fallback on errors and bad answers, off by default |
 | `tests/test_role_source.py` | `OIDC_ROLE_SOURCE`, `OIDC_ROLE_CLIENTS`, the groups claim, `m` grants only for `*` |
@@ -437,10 +437,17 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
   It is set from the class stored with every collection the content comes from,
   never from the `internal` or `PERSONAL_DATA_CLASS` a collection without one is
   checked as. A read of one collection goes through `_audited_read`, which takes
-  the stored class from `_guard_class`. The one exception are the results that
-  only describe collections (`list_collections`, `get_collection_info`): they
-  name the fixed `DESCRIPTION_CLASS`. Never give it to a result that returns
-  stored content.
+  the stored class from `_guard_class`. Two kinds of results name the fixed
+  `DESCRIPTION_CLASS` instead: those that only describe collections
+  (`list_collections`, `get_collection_info`) and those that only confirm a
+  change with status, ids, counts, classes or the caller's own grant
+  (`upsert_points`, `delete_points`, `upsert_documents`, `grant_access`,
+  `revoke_access`, `set_collection_class`, `refresh_acl`). Never give it to a
+  result that returns stored content. The answers to a change of personal
+  documents (`add_personal_document`, `delete_personal_document`,
+  `erase_personal_data`) name the class the collection is checked as,
+  `PERSONAL_DATA_CLASS` included. A tool that names no class stands with its
+  reason in `UNNAMED` of `tests/test_result_class.py`.
 - **Audit rows carry identifiers only.** Never put a query, filter, vector,
   payload or token into a `papaia.audit/1` row; recording never fails the call.
 - **The papaia kit is vendored.** `src/kit.lock` names the wheel under

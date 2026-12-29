@@ -568,16 +568,15 @@ treat it. A result that carries content of a collection names the class of that
 content. The searches (`search_collection`,
 `search_collection_by_text`, `search_collection_by_keyword`,
 `search_my_collections`), `scroll_collection`, `read_document`,
-`outline_document`, `check_quotes`, `list_documents` and the personal document tools (`add_personal_document`,
-`list_personal_documents`, `search_personal_documents`,
-`export_personal_documents`, `delete_personal_document`,
-`export_personal_data`) do so.
+`outline_document`, `check_quotes`, `list_documents` and the personal reads
+(`list_personal_documents`, `search_personal_documents`,
+`export_personal_documents`, `export_personal_data`) do so.
 
 - The class is the one stored with the collection (`data_class` of its entry in
   `_collection_meta`); a value that is not on the scale is named as
   `professional_secret`.
-- A collection without a stored class is checked as described above, but its
-  results name no class.
+- A collection without a stored class is checked as described above, but a
+  result with its content names no class.
 - `search_my_collections` names the highest class of the collections it searched
   (the ones in `collections`), with or without a hit among them. If one of them
   has no stored class, the result names none.
@@ -585,8 +584,19 @@ content. The searches (`search_collection`,
   over none of their content. Their results always name `internal`, whatever
   the classes of the collections; the answer itself still says the class of
   each.
-- No other result names one, among them refused and failed calls and the
-  personal reads while there is no personal collection.
+- The tools that change something answer with status, ids, counts, classes or
+  the grant they were given, and hand over no stored content either. The results
+  of `upsert_points`, `delete_points`, `upsert_documents`, `grant_access`,
+  `revoke_access`, `set_collection_class` and `refresh_acl` always name
+  `internal`, also for a collection without a stored class.
+- `add_personal_document`, `delete_personal_document` and
+  `erase_personal_data` always name a class: the one stored with the personal
+  collection, and `PERSONAL_DATA_CLASS` where none is stored, there is no
+  collection or it was just erased. They say whether and how much one person
+  has stored.
+- No other result names one: `list_acl`, `describe_access`, `check_access`,
+  refused and failed calls, and the personal reads while there is no personal
+  collection.
 
 ### Fenced results
 

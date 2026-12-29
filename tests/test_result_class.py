@@ -10,11 +10,13 @@ import pytest
 from conftest import ADMIN_ROLE, FakeQdrant, structured
 from fakes.embeddings import Embeddings
 from jsonschema import Draft202012Validator
+from qdrant_client.http.exceptions import UnexpectedResponse
 from test_my_collections import OWN, _grants, _world
 from test_personal import PERSONAL_SETTINGS, PersonalQdrant
 
 import mcp_app.tools
 from auth.data_class import highest_stored, stored_class
+from auth.models import CollectionAccess
 from mcp_app.operations import OPERATIONS
 
 KEY = "papaia/data_class"
@@ -309,6 +311,83 @@ async def test_a_refused_description_names_no_class(mcp_client: Any) -> None:
 
 
 # --------------------------------------------------------------------------
+# Answers to a change
+# --------------------------------------------------------------------------
+
+DESCRIPTIONS: list[tuple[str, dict[str, Any]]] = [
+    ("list_collections", {}),
+    ("get_collection_info", {"collection": "c"}),
+]
+CONTENT_WRITES: list[tuple[str, dict[str, Any]]] = [
+    ("upsert_points", {"collection": "c", "points": [
+        {"id": 1, "vector": [0.1, 0.2], "payload": {"text": "alpha"}}]}),
+    ("delete_points", {"collection": "c", "point_ids": [1]}),
+    ("upsert_documents", {"collection": "c", "documents": [{"id": 1, "text": "alpha"}]}),
+]  # fmt: skip
+ADMIN_CHANGES: list[tuple[str, dict[str, Any]]] = [
+    ("grant_access", {"role": "team", "collection": "c", "access": "r"}),
+    ("revoke_access", {"role": "team", "collection": "c"}),
+    ("set_collection_class", {"collection": "c", "data_class": "special"}),
+    ("refresh_acl", {}),
+]
+ENTRIES: dict[str, dict[str, Any] | None] = {
+    "public": {**META, "data_class": "public"},
+    "special": {**META, "data_class": "special"},
+    "off-scale": {**META, "data_class": "top-secret"},
+    "no-class": META,
+    "no-entry": None,
+}
+# upsert_documents needs the entry for the embedding model.
+CHANGES = [
+    pytest.param(role, tool, arguments, meta, id=f"{tool}-{entry}")
+    for role, calls in (("writer", CONTENT_WRITES), (ADMIN_ROLE, ADMIN_CHANGES))
+    for tool, arguments in calls
+    for entry, meta in ENTRIES.items()
+    if not (tool == "upsert_documents" and meta is None)
+]
+
+
+@pytest.mark.parametrize(("role", "tool", "arguments", "meta"), CHANGES)
+async def test_a_change_names_internal_whatever_the_collection_holds(
+    mcp_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    tool: str,
+    arguments: dict[str, Any],
+    meta: dict[str, Any] | None,
+) -> None:
+    grants = {"writer": [CollectionAccess(collection="c", access="rw")]}
+    async with mcp_client([role], grants, ["c"]) as (mcp, qdrant):
+        qdrant.meta["c"] = meta
+        Embeddings().install(monkeypatch)
+        result = await mcp.call(tool, arguments)
+    assert named_class(result) == "internal"
+    # Nothing of the stored or written text is in the answer.
+    assert "alpha" not in str(result)
+    Draft202012Validator(OPERATIONS[tool].output_schema).validate(structured(result))
+
+
+async def test_a_revoke_without_an_acl_collection_names_internal(
+    mcp_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def missing(**kwargs: Any) -> Any:
+        raise UnexpectedResponse(404, "Not Found", b"", None)  # type: ignore[arg-type]
+
+    async with mcp_client([ADMIN_ROLE], {}, ["c"]) as (mcp, qdrant):
+        qdrant.delete = missing
+        result = await mcp.call("revoke_access", {"role": "team", "collection": "c"})
+    assert structured(result) == {"removed": False}
+    assert named_class(result) == "internal"
+
+
+async def test_a_refused_change_names_no_class(mcp_client: Any) -> None:
+    async with mcp_client(["team"], _grants("c"), ["c"]) as (mcp, _):
+        result = await mcp.call("delete_points", {"collection": "c", "point_ids": [1]})
+    assert result["isError"] is True
+    assert KEY not in (result.get("_meta") or {})
+
+
+# --------------------------------------------------------------------------
 # Personal documents
 # --------------------------------------------------------------------------
 
@@ -320,6 +399,8 @@ PERSONAL_CALLS: list[tuple[str, dict[str, Any]]] = [
     ("delete_personal_document", {"document_id": "d1"}),
     ("export_personal_data", {"subject": "sub-test"}),
 ]
+# Their answers name the class the collection is checked as when it stores none.
+PERSONAL_CHANGES = {"add_personal_document", "delete_personal_document"}
 
 
 class _Stored(PersonalQdrant):
@@ -331,7 +412,8 @@ class _Stored(PersonalQdrant):
 
     async def retrieve(self, **kwargs: Any) -> Any:
         self._record("retrieve", **kwargs)
-        return [] if self.entry is None else [SimpleNamespace(payload=dict(self.entry))]
+        return [] if self.entry is None else [
+            SimpleNamespace(id=i, payload=dict(self.entry)) for i in kwargs["ids"]]
 
 
 async def _personal_calls(
@@ -346,7 +428,7 @@ async def _personal_calls(
 
     async with mcp_client([ADMIN_ROLE], {}, settings=PERSONAL_SETTINGS) as (mcp, _):
         monkeypatch.setattr(mcp_app.tools, "qdrant_client", fake_client)
-        Embeddings().install(monkeypatch)
+        Embeddings().install(monkeypatch, queries=True)
         mcp.extra_headers = {ROUTE: "personal"}
         return {tool: named_class(await mcp.call(tool, args)) for tool, args in calls}
 
@@ -360,12 +442,13 @@ async def test_personal_documents_name_the_stored_class(
     assert classes == {tool: "internal" for tool, _ in PERSONAL_CALLS}
 
 
-async def test_personal_documents_without_a_stored_class_name_none(
+async def test_without_a_stored_class_only_the_personal_changes_name_one(
     mcp_client: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     qdrant = _Stored(dict(META), [OWN])
     classes = await _personal_calls(mcp_client, monkeypatch, qdrant, PERSONAL_CALLS)
-    assert classes == {tool: None for tool, _ in PERSONAL_CALLS}
+    assert classes == {
+        tool: "personal" if tool in PERSONAL_CHANGES else None for tool, _ in PERSONAL_CALLS}
 
 
 async def test_the_first_document_names_the_class_it_is_stored_with(
@@ -376,9 +459,56 @@ async def test_the_first_document_names_the_class_it_is_stored_with(
     assert classes == {"add_personal_document": "personal"}
 
 
-async def test_without_a_personal_collection_nothing_is_named(
+async def test_without_a_personal_collection_only_the_changes_name_a_class(
     mcp_client: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     qdrant = _Stored(None, [])
     classes = await _personal_calls(mcp_client, monkeypatch, qdrant, PERSONAL_CALLS[1:])
-    assert classes == {tool: None for tool, _ in PERSONAL_CALLS[1:]}
+    assert classes == {
+        tool: "personal" if tool in PERSONAL_CHANGES else None for tool, _ in PERSONAL_CALLS[1:]}
+
+
+async def test_an_erasure_names_the_class_of_personal_collections(
+    mcp_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = [("erase_personal_data", {"subject": "sub-test"})]
+    for qdrant in (_Stored({**META, "data_class": "public"}, [OWN]), _Stored(None, [])):
+        assert await _personal_calls(mcp_client, monkeypatch, qdrant, call) == {
+            "erase_personal_data": "personal"}
+
+
+# --------------------------------------------------------------------------
+# Every tool
+# --------------------------------------------------------------------------
+
+# The tools whose results name no class, and why. Every other tool names one.
+UNNAMED: dict[str, str] = {
+    "list_acl": "a read that returns the stored grants, document policies of others included",
+    "describe_access": "a read of the caller's rights; clients keep their default for it",
+    "check_access": "a read of the caller's rights; clients keep their default for it",
+}
+UNNAMED_CALLS: list[tuple[str, dict[str, Any]]] = [
+    ("list_acl", {}),
+    ("describe_access", {}),
+    ("check_access", {"resources": [{"type": "collection", "id": "c"}], "right": "read"}),
+]
+# What each tool names while the collections hold the class "partner_contact".
+EXPECTED: dict[str, tuple[dict[str, Any], str | None]] = {
+    **{tool: (args, "partner_contact") for tool, args in [*READS, *PERSONAL_CALLS]},
+    **{tool: (args, "internal") for tool, args in [
+        *DESCRIPTIONS, *CONTENT_WRITES, *ADMIN_CHANGES]},
+    "erase_personal_data": ({"subject": "sub-test"}, "personal"),
+    **{tool: (args, None) for tool, args in UNNAMED_CALLS},
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("tool", sorted(OPERATIONS))
+async def test_every_tool_names_a_class_or_is_listed_with_a_reason(
+    mcp_client: Any, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    assert tool in EXPECTED, f"{tool}: name a class (mcp_app/result_class.py) and add its call"
+    arguments, expected = EXPECTED[tool]
+    qdrant = _Stored({**META, "data_class": "partner_contact"}, ["c", OWN])
+    classes = await _personal_calls(mcp_client, monkeypatch, qdrant, [(tool, arguments)])
+    assert classes[tool] == expected
+    assert (classes[tool] is None) == (tool in UNNAMED), f"{tool}: no class and no reason"

@@ -45,7 +45,7 @@ from qdrant_client.models import (
     VectorParams,
 )
 
-from auth.data_class import collection_class, stored_class
+from auth.data_class import collection_class
 from auth.models import OIDCClaims
 from auth.personal import OWNER_FIELD, collection_for
 from config import Settings
@@ -275,8 +275,7 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
         await hooks.audit(operation, "write", "allowed", ref=hooks.collection_ref(name),
                           data_class=data_class, count=len(points))  # fmt: skip
         answer = {"document_id": doc_id, "chunks": len(points), "data_class": data_class}
-        # A collection made just now holds the class it was made with.
-        return named(answer, data_class if meta is None else stored_class(meta))
+        return named(answer, data_class)
 
     async def list_personal_documents(
         limit: int = 100, offset: str | None = None
@@ -359,7 +358,7 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
         name = collection_for(sub)
         exists, meta = await _state(name)
         if not exists:
-            return {"deleted": False, "points": 0}
+            return named({"deleted": False, "points": 0}, _class(None))
         selector = owner_filter(sub, _is("document_id", document_id))
         async with hooks.service_client() as client:
             found = (await client.count(name, count_filter=selector, exact=True)).count
@@ -371,7 +370,7 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
                 )
         await hooks.audit(operation, "delete", "allowed", ref=hooks.collection_ref(name),
                           data_class=_class(meta), count=found)  # fmt: skip
-        return named({"deleted": found > 0, "points": found}, stored_class(meta))
+        return named({"deleted": found > 0, "points": found}, _class(meta))
 
     async def export_personal_data(
         subject: str, limit: int = 20, offset: str | None = None
@@ -387,7 +386,7 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
             raise ToolError("invalid_input: subject: must contain more than whitespace")
         return await _export(operation, subject, limit, offset)
 
-    async def erase_personal_data(subject: str) -> dict[str, Any]:
+    async def erase_personal_data(subject: str) -> dict[str, Any] | ToolResult:
         """For a request of erasure by a person: delete the personal collection
         of ``subject`` (the token subject, ``sub``) with every document and its
         metadata entry. Requires global manage; every call is audited.
@@ -413,7 +412,7 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
             await hooks.invalidate_acl()
         await hooks.audit(operation, "delete", "allowed", ref=hooks.collection_ref(name),
                           count=points)  # fmt: skip
-        return {"erased": exists, "points": points}
+        return named({"erased": exists, "points": points}, _class(None))
 
     # ----------------------------- helpers -----------------------------
 
@@ -483,6 +482,9 @@ def build_tools(hooks: Hooks) -> list[Callable[..., Any]]:
         return await hooks.audited_read(operation, name, data_class, stored, run)
 
     def _class(meta: dict[str, Any] | None) -> str:
+        """The class a personal collection is checked as. The answers to a change
+        name it too: they carry no stored content, only whether and how much a
+        person has stored."""
         return collection_class(meta, default=settings.personal_data_class)
 
     def _empty_listing() -> dict[str, Any]:
