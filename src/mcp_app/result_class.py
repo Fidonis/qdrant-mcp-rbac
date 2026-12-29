@@ -6,11 +6,13 @@ treat it. Only a class stored with the collection is named: a collection without
 one is checked as ``internal`` by this server (:mod:`auth.data_class`), but a
 result with its content names no class.
 
-Two kinds of results hold nothing from the stored documents and name the fixed
+Three kinds of results hold nothing from the stored documents and name the fixed
 class :data:`DESCRIPTION_CLASS`, whatever class the collection has or lacks:
 
 * those that only describe collections (``list_collections``,
   ``get_collection_info``): names, classes, counts and the configuration;
+* those that answer about the caller's own rights (``describe_access``,
+  ``check_access``): names, rights and yes or no;
 * those that only confirm a change (``upsert_points``, ``delete_points``,
   ``upsert_documents``, ``grant_access``, ``revoke_access``,
   ``set_collection_class``, ``refresh_acl``): status, ids, counts, classes and
@@ -23,7 +25,8 @@ person. They name the class the personal collection is checked as, so
 
 A client may count a result without a class as the highest class the server can
 hold, and then refuse the next write. A new tool therefore names a class, or
-stands with its reason in ``UNNAMED`` of ``tests/test_result_class.py``.
+stands with its reason in ``UNNAMED`` of ``tests/test_result_class.py``, like
+``list_acl``, which returns the stored grants with their document policies.
 """
 from __future__ import annotations
 

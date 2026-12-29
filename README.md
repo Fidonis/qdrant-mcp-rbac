@@ -584,6 +584,8 @@ content. The searches (`search_collection`,
   over none of their content. Their results always name `internal`, whatever
   the classes of the collections; the answer itself still says the class of
   each.
+- `describe_access` and `check_access` answer with names, rights and yes or no.
+  Their results always name `internal` too.
 - The tools that change something answer with status, ids, counts, classes or
   the grant they were given, and hand over no stored content either. The results
   of `upsert_points`, `delete_points`, `upsert_documents`, `grant_access`,
@@ -594,9 +596,9 @@ content. The searches (`search_collection`,
   collection, and `PERSONAL_DATA_CLASS` where none is stored, there is no
   collection or it was just erased. They say whether and how much one person
   has stored.
-- No other result names one: `list_acl`, `describe_access`, `check_access`,
-  refused and failed calls, and the personal reads while there is no personal
-  collection.
+- No other result names one: `list_acl`, which returns the stored grants with
+  their document policies, refused and failed calls, and the personal reads
+  while there is no personal collection.
 
 ### Fenced results
 

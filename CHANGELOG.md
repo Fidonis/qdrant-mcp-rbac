@@ -45,6 +45,8 @@ declared operations sees two new ones and three in version 2.
 - `list_collections` and `get_collection_info` name `internal` in
   `_meta["papaia/data_class"]`, whatever the classes of the collections: their
   results describe collections and carry none of their content.
+  `describe_access` and `check_access`, which answer with names and rights,
+  name it too.
 - `upsert_points`, `delete_points`, `upsert_documents`, `grant_access`,
   `revoke_access`, `set_collection_class` and `refresh_acl` name `internal`
   there too, also for a collection without a stored class: they answer with

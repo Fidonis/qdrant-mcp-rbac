@@ -1178,23 +1178,24 @@ def register_tools(
 
     # ------------- standard operations: the caller's own rights -------------
 
-    async def describe_access() -> dict[str, Any]:
+    async def describe_access() -> dict[str, Any] | ToolResult:
         """Describe your own rights on this server: the collections you may read,
         write (upsert points) or delete in (delete points), grouped by rights, and,
         with global manage, the grants of every holder (``acl_grant``, pattern ``*``).
         Collection names and rights only, never points or payloads.
         """
         token = _require_qdrant_token()
-        return await access.describe_access(
+        answer = await access.describe_access(
             token, _existing_collections, partial(_identity_applies, token)
         )
+        return named(answer, DESCRIPTION_CLASS)
 
     async def check_access(
         resources: Annotated[
             list[access.AccessResource], Field(min_length=1, max_length=access.CHECK_MAX)
         ],
         right: access.Right,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Check one right (read, write or delete) on up to 100 resources, each
         ``{type, id}`` with type ``collection`` (id = collection name) or
         ``acl_grant`` (id = role, ``group:<path>`` or ``user:<sub>``): allowed or
@@ -1203,9 +1204,10 @@ def register_tools(
         allowed.
         """
         token = _require_qdrant_token()
-        return await access.check_access(
+        answer = await access.check_access(
             token, resources, right, _existing_collections, partial(_identity_applies, token)
         )
+        return named(answer, DESCRIPTION_CLASS)
 
     # --------------------- helpers (scoped to closure) --------------------
 

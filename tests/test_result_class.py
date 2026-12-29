@@ -303,6 +303,24 @@ async def test_the_info_of_a_collection_names_internal(
     assert structured(result)["data_class"] == (data_class or "internal")
 
 
+RIGHTS: list[tuple[str, dict[str, Any]]] = [
+    ("describe_access", {}),
+    ("check_access", {"resources": [{"type": "collection", "id": "a"}], "right": "read"}),
+]
+
+
+@pytest.mark.parametrize(("tool", "arguments"), RIGHTS)
+@pytest.mark.parametrize("roles", [["team"], ["nobody"], [ADMIN_ROLE]])
+async def test_the_own_rights_name_internal_whatever_the_collections_hold(
+    mcp_client: Any, roles: list[str], tool: str, arguments: dict[str, Any]
+) -> None:
+    async with mcp_client(roles, _grants(*MIXED), list(MIXED)) as (mcp, qdrant):
+        qdrant.meta.update(MIXED)
+        result = await mcp.call(tool, arguments)
+    assert named_class(result) == "internal"
+    Draft202012Validator(OPERATIONS[tool].output_schema).validate(structured(result))
+
+
 async def test_a_refused_description_names_no_class(mcp_client: Any) -> None:
     async with mcp_client(["team"], _grants("a"), ["a", "c"]) as (mcp, _):
         result = await mcp.call("get_collection_info", {"collection": "c"})
@@ -484,19 +502,13 @@ async def test_an_erasure_names_the_class_of_personal_collections(
 # The tools whose results name no class, and why. Every other tool names one.
 UNNAMED: dict[str, str] = {
     "list_acl": "a read that returns the stored grants, document policies of others included",
-    "describe_access": "a read of the caller's rights; clients keep their default for it",
-    "check_access": "a read of the caller's rights; clients keep their default for it",
 }
-UNNAMED_CALLS: list[tuple[str, dict[str, Any]]] = [
-    ("list_acl", {}),
-    ("describe_access", {}),
-    ("check_access", {"resources": [{"type": "collection", "id": "c"}], "right": "read"}),
-]
+UNNAMED_CALLS: list[tuple[str, dict[str, Any]]] = [("list_acl", {})]
 # What each tool names while the collections hold the class "partner_contact".
 EXPECTED: dict[str, tuple[dict[str, Any], str | None]] = {
     **{tool: (args, "partner_contact") for tool, args in [*READS, *PERSONAL_CALLS]},
     **{tool: (args, "internal") for tool, args in [
-        *DESCRIPTIONS, *CONTENT_WRITES, *ADMIN_CHANGES]},
+        *DESCRIPTIONS, *RIGHTS, *CONTENT_WRITES, *ADMIN_CHANGES]},
     "erase_personal_data": ({"subject": "sub-test"}, "personal"),
     **{tool: (args, None) for tool, args in UNNAMED_CALLS},
 }  # fmt: skip
