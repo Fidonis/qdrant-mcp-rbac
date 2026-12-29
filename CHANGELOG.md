@@ -38,13 +38,23 @@ declared operations sees two new ones and three in version 2.
 - A result that carries content of a collection names its data class in
   `_meta["papaia/data_class"]`: the searches, `scroll_collection`,
   `read_document`, `outline_document`, `check_quotes`, `list_documents` and the
-  personal document tools. The class is the one stored with the collection, the
+  personal reads. The class is the one stored with the collection, the
   highest one where `search_my_collections` searched several, and
   `professional_secret` for a value off the scale. Where a collection has no
   stored class, the result names none.
 - `list_collections` and `get_collection_info` name `internal` in
   `_meta["papaia/data_class"]`, whatever the classes of the collections: their
   results describe collections and carry none of their content.
+  `describe_access` and `check_access`, which answer with names and rights,
+  name it too.
+- `upsert_points`, `delete_points`, `upsert_documents`, `grant_access`,
+  `revoke_access`, `set_collection_class` and `refresh_acl` name `internal`
+  there too, also for a collection without a stored class: they answer with
+  status, ids, counts, classes or the grant they were given.
+  `add_personal_document` and `delete_personal_document` name the class stored
+  with the personal collection, `PERSONAL_DATA_CLASS` where there is none, and
+  `erase_personal_data` always the latter. A client that counts a result
+  without a class as the highest one no longer does so for these answers.
 
 ### Changed
 - `search_collection_by_text`, `search_my_collections` and
