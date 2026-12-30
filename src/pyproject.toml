@@ -1,6 +1,6 @@
 [project]
 name = "qdrant-mcp-rbac"
-version = "0.7.0"
+version = "0.8.0"
 description = "FastMCP server exposing Qdrant with OIDC-based role-based access control"
 readme = "../README.md"
 requires-python = ">=3.12"
@@ -19,7 +19,7 @@ dependencies = [
     # Shared contract package of the papaia platform: the data class scale,
     # the papaia.audit/1 format and its outbox writer. Vendored with its SHA-256
     # in kit.lock; never resolved from an index.
-    "papaia-kit==0.4.0",
+    "papaia-kit==0.6.0",
 ]
 
 [dependency-groups]
@@ -34,7 +34,7 @@ dev = [
 package = false
 
 [tool.uv.sources]
-papaia-kit = { path = "vendor/papaia-kit/0.4.0/papaia_kit-0.4.0-py3-none-any.whl" }
+papaia-kit = { path = "vendor/papaia-kit/0.6.0/papaia_kit-0.6.0-py3-none-any.whl" }
 
 [tool.ruff]
 line-length = 100

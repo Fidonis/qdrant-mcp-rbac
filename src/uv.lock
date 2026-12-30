@@ -1097,8 +1097,8 @@ wheels = [
 
 [[package]]
 name = "papaia-kit"
-version = "0.4.0"
-source = { path = "vendor/papaia-kit/0.4.0/papaia_kit-0.4.0-py3-none-any.whl" }
+version = "0.6.0"
+source = { path = "vendor/papaia-kit/0.6.0/papaia_kit-0.6.0-py3-none-any.whl" }
 dependencies = [
     { name = "cryptography" },
     { name = "jinja2" },
@@ -1108,7 +1108,7 @@ dependencies = [
     { name = "referencing" },
 ]
 wheels = [
-    { filename = "papaia_kit-0.4.0-py3-none-any.whl", hash = "sha256:b303b52b9d0cb2f4fc4def2f4f2800a23052d6a0c710dff00981b714a5d6fc68" },
+    { filename = "papaia_kit-0.6.0-py3-none-any.whl", hash = "sha256:183be0ffb13ba4c50b887849581d8ade1d00d1068fd4df0b9d6cce7688bf282b" },
 ]
 
 [package.metadata]
@@ -1497,7 +1497,7 @@ wheels = [
 
 [[package]]
 name = "qdrant-mcp-rbac"
-version = "0.7.0"
+version = "0.8.0"
 source = { virtual = "." }
 dependencies = [
     { name = "fastmcp" },
@@ -1525,7 +1525,7 @@ requires-dist = [
     { name = "fastmcp", specifier = ">=3.4.10" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "jsonschema", specifier = ">=4.26.0" },
-    { name = "papaia-kit", path = "vendor/papaia-kit/0.4.0/papaia_kit-0.4.0-py3-none-any.whl" },
+    { name = "papaia-kit", path = "vendor/papaia-kit/0.6.0/papaia_kit-0.6.0-py3-none-any.whl" },
     { name = "pydantic", specifier = ">=2.7.0" },
     { name = "pydantic-settings", specifier = ">=2.14.2" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.9" },

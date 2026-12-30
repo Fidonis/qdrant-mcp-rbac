@@ -211,6 +211,31 @@ def _personal(qdrant: FakeQdrant, *, exists: bool = True) -> None:
     qdrant.query_points = query_points  # type: ignore[method-assign]
 
 
+async def test_a_long_personal_document_is_limited_as_well(
+    mcp_client: Any, endpoints: Endpoints
+) -> None:
+    async with mcp_client(["team"], _grants("a"), ["a"], settings=PERSONAL) as (mcp, qdrant):
+        _personal(qdrant)
+        others = qdrant.query_points
+
+        async def query_points(**kwargs: Any) -> Any:
+            if kwargs["collection_name"] != OWN:
+                return await others(**kwargs)
+            return SimpleNamespace(points=[
+                SimpleNamespace(id=f"{document}-{i}", score=0.9, version=0, payload={
+                    OWNER_FIELD: "sub-test", "document_id": document, "text": "own"})
+                for document, i in (("long", 0), ("long", 1), ("long", 2), ("short", 0))
+            ])
+
+        qdrant.query_points = query_points  # type: ignore[method-assign]
+        endpoints.install()
+        mcp.extra_headers = {"X-Papaia-Route-Class": "personal"}
+        answer = structured(await mcp.call(
+            "search_my_collections", {"query": "q", "max_per_document": 1}))
+    own = [hit["id"] for hit in answer["results"] if hit["collection"] == OWN]
+    assert own == ["long-0", "short-0"]
+
+
 @pytest.mark.parametrize("roles", [["team"], [ADMIN_ROLE]])
 async def test_the_own_personal_collection_is_searched_and_marked(
     mcp_client: Any, endpoints: Endpoints, roles: list[str]

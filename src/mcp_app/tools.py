@@ -6,24 +6,27 @@ checked before the tool runs. The standard operations ``describe_access`` and
 ``check_access`` answer with the caller's own rights (:mod:`mcp_app.access`).
 
 Every read of stored content checks the collection's data class against the
-route class of the request (:mod:`auth.data_class`), hands the content over
-fenced (:mod:`mcp_app.fence`) and leaves a ``papaia.audit/1`` row
+route class of the request (:mod:`auth.data_class`), names the stored class on
+the result (:mod:`mcp_app.result_class`), hands the content over fenced
+(:mod:`mcp_app.fence`) and leaves a ``papaia.audit/1`` row
 (:mod:`mcp_app.audit`), as do refusals for the class and changes of grants
 and data classes.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
 from functools import partial
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 
 import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_request
+from fastmcp.tools import ToolResult
 from pydantic import Field, ValidationError
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from qdrant_client.models import Document, FieldCondition, Filter, MatchValue, PointStruct
@@ -36,7 +39,9 @@ from auth.data_class import (
     ROUTE_CLASS_HEADER,
     collection_class,
     exceeds,
+    highest_stored,
     route_class,
+    stored_class,
 )
 from auth.doc_filter import DENY_ALL, build_doc_filter, combine_with_user_filter
 from auth.holders import holder_error, holder_type
@@ -57,13 +62,14 @@ from qdrant import meta as qmeta
 from qdrant.client import qdrant_client
 from qdrant.names import reaches_qdrant_as_written
 
-from . import access, audit_ref, personal, retrieval
+from . import access, audit_ref, personal, quoting, retrieval
 from . import documents as docs
 from .audit import AuditLog, Effect, Result, build_row, correlation_id
 from .client_effects import client_effects_from_settings, make_gate
 from .fence import DESCRIPTION_NOTE, Fence
 from .middleware import STATE_CLAIMS, STATE_QDRANT_TOKEN
 from .operations import CLIENT_EFFECT_OF, OPERATIONS, declared_tool
+from .result_class import DESCRIPTION_CLASS, named
 
 logger = logging.getLogger(__name__)
 
@@ -85,8 +91,11 @@ FENCED_TOOLS = frozenset(
         "search_personal_documents",
         "search_collection_by_keyword",
         "read_document",
+        "outline_document",
     }
 )
+# Chunks of one document that the outline and the check of quotations look at.
+_MAX_DOCUMENT_CHUNKS = 5000
 
 
 def register_tools(
@@ -131,7 +140,7 @@ def register_tools(
 
     # -------------------------- data tools --------------------------
 
-    async def list_collections() -> dict[str, Any]:
+    async def list_collections() -> dict[str, Any] | ToolResult:
         """List Qdrant collections the caller has at least read access to.
 
         Internal system collections (ACL grants, embedding metadata) are
@@ -149,19 +158,21 @@ def register_tools(
             listed = sorted(
                 {rule.collection for rule in token.access_rules} - system_collections
             )
-        return {
+        answer = {
             "collections": listed,
             "data_classes": await _classes_of(listed),
             "route_class": _route_class(),
         }
+        return named(answer, DESCRIPTION_CLASS)
 
-    async def get_collection_info(collection: str) -> dict[str, Any]:
+    async def get_collection_info(collection: str) -> dict[str, Any] | ToolResult:
         """Return metadata for a single collection, with its data class. Requires
         read access."""
         token = await _require_read(collection, "get_collection_info")
         async with qdrant_client(qdrant_url, token.token) as client:
             info = await qcoll.get_info(client, collection=collection)
-        return {**info, "data_class": collection_class(await _read_meta(collection))}
+        answer = {**info, "data_class": collection_class(await _read_meta(collection))}
+        return named(answer, DESCRIPTION_CLASS)
 
     async def search_collection(
         collection: str,
@@ -169,11 +180,11 @@ def register_tools(
         limit: int = 10,
         query_filter: dict[str, Any] | None = None,
         with_payload: bool = True,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Run a vector similarity search. Requires read access, and a data class
         of the collection at most the route class of the request."""
         token = await _require_read(collection, "search_collection")
-        data_class = await _guard_class(collection, "search_collection")
+        data_class, stored = await _guard_class(collection, "search_collection")
 
         async def run() -> tuple[dict[str, Any], int]:
             effective_filter, deny_all, redact = await _read_filter(
@@ -192,7 +203,7 @@ def register_tools(
                 )
             return {**_fenced(_redacted(results, redact)), "count": len(results)}, len(results)
 
-        return await _audited_read("search_collection", collection, data_class, run)
+        return await _audited_read("search_collection", collection, data_class, stored, run)
 
     async def search_collection_by_text(
         collection: str,
@@ -200,7 +211,10 @@ def register_tools(
         limit: int = 10,
         query_filter: dict[str, Any] | None = None,
         with_payload: bool = True,
-    ) -> dict[str, Any]:
+        mode: Literal["hybrid", "dense"] | None = None,
+        rerank: bool | None = None,
+        max_per_document: int | None = None,
+    ) -> dict[str, Any] | ToolResult:
         """Search a collection using a natural-language text query.
 
         The query is embedded via the server's configured OpenAI-compatible
@@ -210,13 +224,20 @@ def register_tools(
         terms such as article numbers or names are found as well. Where the
         server reranks, hits come in the reranker's order with their
         ``rerank_score``. Hits carry ``page_start``/``page_end`` when the ingest
-        recorded the pages. Requires read access, and a data class of the
-        collection at most the route class of the request.
+        recorded the pages, and ``section`` in the payload names the headings a
+        passage stands under.
+
+        ``max_per_document`` limits the hits of one document, so that a long
+        document does not crowd out the others; use it for questions across
+        many documents. ``mode`` (``hybrid`` or ``dense``) and ``rerank``
+        override how the server searches, for comparing the ways; the answer
+        names what was used in ``mode`` and ``reranked``. Requires read access,
+        and a data class of the collection at most the route class of the request.
         """
         if not query.strip():
             raise ToolError("query must be a non-empty string")
         token = await _require_read(collection, "search_collection_by_text")
-        data_class = await _guard_class(collection, "search_collection_by_text")
+        data_class, stored = await _guard_class(collection, "search_collection_by_text")
 
         async def run() -> tuple[dict[str, Any], int]:
             vector = await _query_vector(collection, query, data_class)
@@ -225,26 +246,48 @@ def register_tools(
             )
             if deny_all:
                 return {**_fenced([]), "count": 0}, 0
+            use_reranker = reranker.enabled and rerank is not False
+            hybrid = mode != "dense" and await _is_hybrid(collection)
+            depth = reranker.depth(limit) if use_reranker else limit
+            if max_per_document is not None:
+                depth = max(depth, retrieval.spread_depth(limit))
             hits = await _text_hits(
-                token, collection, query, vector, reranker.depth(limit), effective_filter
+                token, collection, query, vector, depth, effective_filter, hybrid=hybrid
             )
-            extra: dict[str, Any] = {}
-            if reranker.enabled:
-                reranked = await reranker.rerank(
-                    query, hits, top_k=limit, data_class=data_class
+            if max_per_document is not None and use_reranker:
+                # More candidates than the reranker is set up for would only
+                # make it slow; the best of each document are enough.
+                hits = retrieval.candidates_per_document(
+                    hits, max_per_document, reranker.depth(limit)
                 )
+            extra: dict[str, Any] = {}
+            if mode is not None:
+                extra["mode"] = "hybrid" if hybrid else "dense"
+            if rerank is not None and not use_reranker:
+                extra["reranked"] = False
+            if use_reranker:
+                reranked = await reranker.rerank(
+                    query, hits, data_class=data_class,
+                    top_k=limit if max_per_document is None else len(hits),
+                )  # fmt: skip
                 extra["reranked"] = reranked is not None
-                hits = reranked if reranked is not None else hits[:limit]
+                hits = reranked if reranked is not None else hits
+            if max_per_document is not None:
+                hits = retrieval.limit_per_document(hits, max_per_document)
+            hits = hits[:limit]
             results = retrieval.shape_hits(_redacted(hits, redact), with_payload=with_payload)
             return {**_fenced(results), "count": len(results), **extra}, len(results)
 
-        return await _audited_read("search_collection_by_text", collection, data_class, run)
+        return await _audited_read(
+            "search_collection_by_text", collection, data_class, stored, run
+        )
 
     async def search_my_collections(
         query: str,
         limit: int = 10,
         collections: list[str] | None = None,
-    ) -> dict[str, Any]:
+        max_per_document: int | None = None,
+    ) -> dict[str, Any] | ToolResult:
         """Search every collection you may read with one natural-language query.
 
         Searches all collections you hold read access on, or only the ones
@@ -257,7 +300,9 @@ def register_tools(
         example ``no_embedding_model``), so an empty result can be explained.
         Without ``collections`` your own personal collection is searched as
         well (only yours, with only your documents); its hits carry
-        ``personal: true``. Requires read access on each collection searched.
+        ``personal: true``. ``max_per_document`` limits the hits of one
+        document, so that a long document does not crowd out the others.
+        Requires read access on each collection searched.
         """
         operation = "search_my_collections"
         if not query.strip():
@@ -300,15 +345,19 @@ def register_tools(
             if not exists:
                 own = None
 
-        # (collection, data class, embedding model, vector size)
-        plans: list[tuple[str, str, str, int | None]] = []
+        depth = reranker.depth(limit)
+        if max_per_document is not None:
+            depth = max(depth, retrieval.spread_depth(limit))
+
+        # (collection, data class, stored class, embedding model, vector size)
+        plans: list[tuple[str, str, str | None, str, int | None]] = []
         if own is not None:
             name = own[0]
             try:
                 # Refused here (class_exceeded) when the route class of the
                 # request is below the class of the personal collection,
                 # before its query is embedded with that class.
-                data_class = await _guard_class(name, operation)
+                data_class, stored = await _guard_class(name, operation)
                 meta = await _read_meta(name)
                 model_name = personal.embedding_model(meta, settings)
             except ToolError as exc:
@@ -318,12 +367,12 @@ def register_tools(
             else:
                 dimension = (meta or {}).get("vector_dimension")
                 plans.append((
-                    name, data_class, model_name,
+                    name, data_class, stored, model_name,
                     dimension if isinstance(dimension, int) else None,
                 ))  # fmt: skip
         for name in targets:
             try:
-                data_class = await _guard_class(name, operation)
+                data_class, stored = await _guard_class(name, operation)
                 meta = await _read_meta(name)
             except ToolError as exc:
                 skip(name, exc, "unavailable")
@@ -333,13 +382,13 @@ def register_tools(
             except ToolError as exc:
                 skip(name, ToolError(f"no_embedding_model: {exc}"), "no_embedding_model")
                 continue
-            plans.append((name, data_class, model_name, dimension))
+            plans.append((name, data_class, stored, model_name, dimension))
 
         # One embedding per model and data class: each request names exactly
         # the class of the collections it serves.
         vectors: dict[tuple[str, str], list[float]] = {}
         failed: dict[tuple[str, str], ToolError] = {}
-        for _, data_class, model_name, _ in plans:
+        for _, data_class, _, model_name, _ in plans:
             key = (model_name, data_class)
             if key not in vectors and key not in failed:
                 try:
@@ -353,9 +402,9 @@ def register_tools(
             raise next(iter(failed.values()))
 
         rankings: list[list[dict[str, Any]]] = []
-        searched: list[tuple[str, str]] = []
+        searched: list[tuple[str, str, str | None]] = []
         redacting: dict[str, bool] = {}
-        for name, data_class, model_name, dimension in plans:
+        for name, data_class, stored, model_name, dimension in plans:
             mine = own is not None and name == own[0]
             if (model_name, data_class) in failed:
                 skip(name, failed[(model_name, data_class)], "embedding_failed")
@@ -374,7 +423,7 @@ def register_tools(
                 try:
                     async with qdrant_client(qdrant_url, service_token_factory()) as client:
                         own_found = await personal.own_hits(
-                            client, name, own[1], vector, reranker.depth(limit)
+                            client, name, own[1], vector, depth
                         )
                 except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
                     logger.info("Search of the personal collection failed: %s",
@@ -387,14 +436,14 @@ def register_tools(
                     for hit in own_found
                 ])  # fmt: skip
                 redacting[name] = False
-                searched.append((name, data_class))
+                searched.append((name, data_class, stored))
                 continue
             effective_filter, deny_all, redact = await _read_filter(token, name, None)
             hits: list[dict[str, Any]] = []
             if not deny_all:
                 try:
                     hits = await _text_hits(
-                        token, name, query, vector, reranker.depth(limit), effective_filter
+                        token, name, query, vector, depth, effective_filter
                     )
                 except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
                     logger.info(
@@ -406,13 +455,25 @@ def register_tools(
                 [{**hit, "collection": name, "_class": data_class} for hit in hits]
             )
             redacting[name] = redact
-            searched.append((name, data_class))
+            searched.append((name, data_class, stored))
 
         extra: dict[str, Any] = {}
         merged: list[dict[str, Any]] | None = None
         if reranker.enabled:
-            merged = await _rerank_by_class(query, rankings, limit)
+            merged = await _rerank_by_class(
+                query,
+                rankings,
+                limit if max_per_document is None else reranker.candidates,
+                max_per_document,
+            )
             extra["reranked"] = merged is not None
+        if max_per_document is not None:
+            # A document belongs to one collection, so limiting every ranking
+            # limits the merged one.
+            if merged is None:
+                rankings = [retrieval.limit_per_document(r, max_per_document) for r in rankings]
+            else:
+                merged = retrieval.limit_per_document(merged, max_per_document)[:limit]
         if merged is None:
             merged = retrieval.fuse_ranked([r[:limit] for r in rankings], limit)
         merged = [
@@ -422,7 +483,7 @@ def register_tools(
             _redacted([hit], redacting[hit["collection"]])[0] for hit in merged
         ]
         results = retrieval.shape_hits(merged, with_payload=True)
-        for name, data_class in searched:
+        for name, data_class, _ in searched:
             count = sum(1 for hit in results if hit["collection"] == name)
             await _audit(
                 operation,
@@ -432,13 +493,15 @@ def register_tools(
                 data_class=data_class,
                 count=count,
             )
-        return {
+        answer = {
             **_fenced(results),
             "count": len(results),
-            "collections": [name for name, _ in searched],
+            "collections": [name for name, _, _ in searched],
             "skipped": skipped,
             **extra,
         }
+        # Over every searched collection, with or without a hit.
+        return named(answer, highest_stored(stored for _, _, stored in searched))
 
     async def search_collection_by_keyword(
         collection: str,
@@ -447,19 +510,23 @@ def register_tools(
         offset: str | int | None = None,
         query_filter: dict[str, Any] | None = None,
         with_payload: bool = True,
-    ) -> dict[str, Any]:
+        phrase: bool = False,
+    ) -> dict[str, Any] | ToolResult:
         """Find the chunks whose text contains the words of ``query`` exactly.
 
         Use it for article numbers, codes, names and other exact terms. With
         the collection's full-text index every word of ``query`` must occur in
         the chunk text, in any order; without that index ``query`` must occur
-        as written. Hits are not ranked; page through them with the returned
-        ``next_offset`` (``null`` on the last page). Requires read access.
+        as written. ``phrase: true`` finds the words next to each other in this
+        order only, and needs a full-text index made for phrases
+        (``phrase_not_supported`` otherwise). Hits are not ranked; page through
+        them with the returned ``next_offset`` (``null`` on the last page).
+        Requires read access.
         """
         if not query.strip():
             raise ToolError("query must be a non-empty string")
         token = await _require_read(collection, "search_collection_by_keyword")
-        data_class = await _guard_class(collection, "search_collection_by_keyword")
+        data_class, stored = await _guard_class(collection, "search_collection_by_keyword")
 
         async def run() -> tuple[dict[str, Any], int]:
             effective_filter, deny_all, redact = await _read_filter(
@@ -468,7 +535,12 @@ def register_tools(
             if deny_all:
                 return {**_fenced([]), "count": 0, "next_offset": None}, 0
             if token.has_global_manage:
+                if phrase:
+                    # The index may have been dropped to have it made for phrases.
+                    text_indexed.discard(collection)
                 await _ensure_text_index(token, collection)
+            if phrase:
+                await _require_phrases(collection)
             async with qdrant_client(qdrant_url, token.token) as client:
                 hits, next_offset = await retrieval.keyword(
                     client,
@@ -478,12 +550,15 @@ def register_tools(
                     limit=limit,
                     offset=offset,
                     query_filter=effective_filter,
+                    phrase=phrase,
                 )
             results = retrieval.shape_hits(_redacted(hits, redact), with_payload=with_payload)
             answer = {**_fenced(results), "count": len(results), "next_offset": next_offset}
             return answer, len(results)
 
-        return await _audited_read("search_collection_by_keyword", collection, data_class, run)
+        return await _audited_read(
+            "search_collection_by_keyword", collection, data_class, stored, run
+        )
 
     async def scroll_collection(
         collection: str,
@@ -491,7 +566,7 @@ def register_tools(
         offset: str | int | None = None,
         query_filter: dict[str, Any] | None = None,
         with_payload: bool = True,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """List points in a collection without a query (full inventory).
 
         Returns up to *limit* points from *collection*, optionally starting
@@ -503,7 +578,7 @@ def register_tools(
         collection at most the route class of the request.
         """
         token = await _require_read(collection, "scroll_collection")
-        data_class = await _guard_class(collection, "scroll_collection")
+        data_class, stored = await _guard_class(collection, "scroll_collection")
 
         async def run() -> tuple[dict[str, Any], int]:
             effective_filter, deny_all, redact = await _read_filter(
@@ -523,13 +598,13 @@ def register_tools(
             answer = _fenced(_redacted(results, redact))
             return {**answer, "next_offset": next_offset}, len(results)
 
-        return await _audited_read("scroll_collection", collection, data_class, run)
+        return await _audited_read("scroll_collection", collection, data_class, stored, run)
 
     async def list_documents(
         collection: str,
         limit: int = 1000,
         query_filter: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """List the distinct documents in a collection with their chunk counts.
 
         Documents are stored as multiple overlapping chunks (points); this tool
@@ -543,12 +618,12 @@ def register_tools(
         the request.
         """
         token = await _require_read(collection, "list_documents")
-        data_class = await _guard_class(collection, "list_documents")
+        data_class, stored = await _guard_class(collection, "list_documents")
 
         async def run() -> tuple[dict[str, Any], int]:
             effective_filter, deny_all, _ = await _read_filter(token, collection, query_filter)
             if deny_all:
-                return {"documents": [], "count": 0}, 0
+                return {"documents": [], "count": 0, "truncated": False}, 0
             async with qdrant_client(qdrant_url, token.token) as client:
                 try:
                     hits = await qcoll.facet(
@@ -583,16 +658,21 @@ def register_tools(
                 }
                 for h in hits
             ]
-            return {"documents": documents, "count": len(documents)}, len(documents)
+            # Says that the list may go on: a count equal to the limit is no total.
+            return {
+                "documents": documents,
+                "count": len(documents),
+                "truncated": len(documents) >= limit,
+            }, len(documents)
 
-        return await _audited_read("list_documents", collection, data_class, run)
+        return await _audited_read("list_documents", collection, data_class, stored, run)
 
     async def read_document(
         collection: str,
         source: str,
         offset: int = 0,
         limit: int = 20,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Read one document in order, a page of chunks per call.
 
         ``source`` names the document as search hits and ``list_documents`` do.
@@ -606,7 +686,7 @@ def register_tools(
         readable chunk is answered ``not_found``. Requires read access.
         """
         token = await _require_read(collection, "read_document")
-        data_class = await _guard_class(collection, "read_document")
+        data_class, stored = await _guard_class(collection, "read_document")
 
         async def run() -> tuple[dict[str, Any], int]:
             effective_filter, deny_all, redact = await _read_filter(token, collection, None)
@@ -637,12 +717,90 @@ def register_tools(
             }
             return answer, len(results)
 
-        return await _audited_read("read_document", collection, data_class, run)
+        return await _audited_read("read_document", collection, data_class, stored, run)
+
+    async def outline_document(
+        collection: str, source: str
+    ) -> dict[str, Any] | ToolResult:
+        """The headings of one document in order, to find the part worth reading.
+
+        ``source`` names the document as search hits and ``list_documents`` do.
+        Each entry names the heading path in ``payload.section`` (``null`` for
+        text under no heading), the ``chunk_index`` it starts at, its number of
+        ``chunks`` and, where recorded, the pages. Read the part with
+        ``read_document`` and ``offset`` = ``chunk_index``. Documents without
+        recorded headings come back as one entry. The rights of a search apply.
+        Requires read access.
+        """
+        token = await _require_read(collection, "outline_document")
+        data_class, stored = await _guard_class(collection, "outline_document")
+
+        async def run() -> tuple[dict[str, Any], int]:
+            chunks, truncated, redact = await _whole_document(
+                token, collection, source,
+                [retrieval.CHUNK_INDEX_FIELD, *retrieval.PAGE_FIELDS, "section"],
+            )  # fmt: skip
+            entries = quoting.outline(_redacted(chunks, redact), retrieval.PAGE_FIELDS)
+            answer = {
+                # A heading is document text, and the only text an outline has.
+                **_fenced(entries, also=("section",)),
+                "count": len(entries),
+                "total_chunks": len(chunks),
+                "truncated": truncated,
+            }
+            return answer, len(entries)
+
+        return await _audited_read("outline_document", collection, data_class, stored, run)
+
+    async def check_quotes(
+        collection: str, source: str, quotes: list[str]
+    ) -> dict[str, Any] | ToolResult:
+        """Check that quotations stand in a document word for word.
+
+        Use it before you hand a quotation on. ``source`` names the document as
+        search hits do. ``results`` answers for each quotation, in the asked
+        order: ``status`` ``found``, ``not_found``, ``too_short`` or
+        ``not_checked``; for a found one the ``chunk_index`` and, where recorded,
+        the pages to cite. Case, white space, quotation marks and dashes may
+        differ; words, numbers and their order may not, and a number counts
+        whole. Words left out with
+        ``...`` are accepted and reported as ``elided``, at most ten parts to a
+        quotation. ``not_found`` means not in the part of the document you may
+        read; correct the quotation or leave it out. ``not_checked`` says nothing
+        about the quotation: the work of one call was used up before, or the
+        document has more text than one call compares; ask again with fewer or
+        longer quotations, or read the place with ``read_document``.
+        ``complete: false`` says that a document of very many chunks was only
+        checked in part, or that a quotation is ``not_checked``.
+        Requires read access.
+        """
+        token = await _require_read(collection, "check_quotes")
+        data_class, stored = await _guard_class(collection, "check_quotes")
+
+        async def run() -> tuple[dict[str, Any], int]:
+            for number, quote in enumerate(quotes):
+                if len(quoting.parts_of(quote)) > quoting.MAX_PARTS:
+                    raise ToolError(
+                        f"invalid_input: quotes.{number}: more than {quoting.MAX_PARTS} "
+                        "parts separated by '...'"
+                    )
+            chunks, truncated, _ = await _whole_document(
+                token, collection, source,
+                [retrieval.CHUNK_INDEX_FIELD, *retrieval.PAGE_FIELDS, text_field],
+            )  # fmt: skip
+            # Comparing is pure computation over up to a few megabytes.
+            results = await asyncio.to_thread(quoting.check, chunks, quotes, text_field)
+            statuses = [result["status"] for result in results]
+            found = statuses.count("found")
+            complete = not truncated and "not_checked" not in statuses
+            return {"results": results, "found": found, "complete": complete}, found
+
+        return await _audited_read("check_quotes", collection, data_class, stored, run)
 
     async def upsert_points(
         collection: str,
         points: list[dict[str, Any]],
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Insert or update points. Requires read-write access.
 
         Each point must contain ``id``, ``vector``, and optionally ``payload``.
@@ -659,25 +817,27 @@ def register_tools(
         token = await _require_write(collection, "upsert_points")
         await _refuse_identity_write(token, collection, "upsert_points")
         async with qdrant_client(qdrant_url, token.token) as client:
-            return await qcoll.upsert(client, collection=collection, points=structs)
+            answer = await qcoll.upsert(client, collection=collection, points=structs)
+        return named(answer, DESCRIPTION_CLASS)
 
     async def delete_points(
         collection: str,
         point_ids: list[str | int],
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Delete points by id. Requires read-write access."""
         await _refuse_system_write(collection, "delete_points", "delete")
         token = await _require_write(collection, "delete_points", "delete")
         await _refuse_identity_write(token, collection, "delete_points", "delete")
         async with qdrant_client(qdrant_url, token.token) as client:
-            return await qcoll.delete(
+            answer = await qcoll.delete(
                 client, collection=collection, point_ids=point_ids
             )
+        return named(answer, DESCRIPTION_CLASS)
 
     async def upsert_documents(
         collection: str,
         documents: list[dict[str, Any]],
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Insert or update documents given as text; the server embeds them.
 
         Each document is ``{id, text, payload?}`` and becomes one point with
@@ -733,7 +893,9 @@ def register_tools(
             answer = await qcoll.upsert(client, collection=collection, points=structs)
         await _audit(operation, "write", "allowed", ref=_collection_ref(collection),
                      data_class=data_class, count=len(structs))  # fmt: skip
-        return {**answer, "count": len(structs), "data_class": data_class}
+        return named(
+            {**answer, "count": len(structs), "data_class": data_class}, DESCRIPTION_CLASS
+        )
 
     # --------------------------- ACL tools --------------------------
 
@@ -784,7 +946,7 @@ def register_tools(
         collection: str,
         access: QdrantAccessLevel,
         doc_policy: DocPolicy | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Grant ``role`` the given ``access`` on ``collection``. Admin only.
 
         ``role`` names the holder of the grant:
@@ -908,9 +1070,12 @@ def register_tools(
             access,
         )
         await _audit("grant_access", "write", "allowed", ref=_grant_ref(role, collection))
-        return {"granted": {**entry.model_dump(), "holder_type": kind}}
+        # The grant as the caller sent it; nothing is read from the collection.
+        return named(
+            {"granted": {**entry.model_dump(), "holder_type": kind}}, DESCRIPTION_CLASS
+        )
 
-    async def revoke_access(role: str, collection: str) -> dict[str, Any]:
+    async def revoke_access(role: str, collection: str) -> dict[str, Any] | ToolResult:
         """Revoke a grant for ``(role, collection)``. Admin only.
 
         ``role`` is the holder exactly as granted: a role name,
@@ -934,7 +1099,7 @@ def register_tools(
                 )
             except UnexpectedResponse as exc:
                 if exc.status_code == 404:
-                    return {"removed": False}
+                    return named({"removed": False}, DESCRIPTION_CLASS)
                 raise
         await resolver.invalidate()
         claims = _require_claims()
@@ -945,9 +1110,11 @@ def register_tools(
             collection,
         )
         await _audit("revoke_access", "delete", "allowed", ref=_grant_ref(role, collection))
-        return {"removed": True}
+        return named({"removed": True}, DESCRIPTION_CLASS)
 
-    async def set_collection_class(collection: str, data_class: str) -> dict[str, Any]:
+    async def set_collection_class(
+        collection: str, data_class: str
+    ) -> dict[str, Any] | ToolResult:
         """Set the data class of ``collection``. Admin only.
 
         The class is stored as ``data_class`` in the collection's entry of the
@@ -998,33 +1165,37 @@ def register_tools(
             ref=_collection_ref(collection),
             data_class=data_class,
         )
-        return {"collection": collection, "data_class": data_class, "previous": previous}
+        return named(
+            {"collection": collection, "data_class": data_class, "previous": previous},
+            DESCRIPTION_CLASS,
+        )
 
-    async def refresh_acl() -> dict[str, Any]:
+    async def refresh_acl() -> dict[str, Any] | ToolResult:
         """Force a reload of the in-memory ACL cache. Admin only."""
         await _require_admin_audited("refresh_acl", "read", None, None)
         await resolver.invalidate()
-        return {"status": "invalidated"}
+        return named({"status": "invalidated"}, DESCRIPTION_CLASS)
 
     # ------------- standard operations: the caller's own rights -------------
 
-    async def describe_access() -> dict[str, Any]:
+    async def describe_access() -> dict[str, Any] | ToolResult:
         """Describe your own rights on this server: the collections you may read,
         write (upsert points) or delete in (delete points), grouped by rights, and,
         with global manage, the grants of every holder (``acl_grant``, pattern ``*``).
         Collection names and rights only, never points or payloads.
         """
         token = _require_qdrant_token()
-        return await access.describe_access(
+        answer = await access.describe_access(
             token, _existing_collections, partial(_identity_applies, token)
         )
+        return named(answer, DESCRIPTION_CLASS)
 
     async def check_access(
         resources: Annotated[
             list[access.AccessResource], Field(min_length=1, max_length=access.CHECK_MAX)
         ],
         right: access.Right,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | ToolResult:
         """Check one right (read, write or delete) on up to 100 resources, each
         ``{type, id}`` with type ``collection`` (id = collection name) or
         ``acl_grant`` (id = role, ``group:<path>`` or ``user:<sub>``): allowed or
@@ -1033,9 +1204,10 @@ def register_tools(
         allowed.
         """
         token = _require_qdrant_token()
-        return await access.check_access(
+        answer = await access.check_access(
             token, resources, right, _existing_collections, partial(_identity_applies, token)
         )
+        return named(answer, DESCRIPTION_CLASS)
 
     # --------------------- helpers (scoped to closure) --------------------
 
@@ -1101,7 +1273,10 @@ def register_tools(
             points.append((pid, text, payload))
         return points
     async def _rerank_by_class(
-        query: str, rankings: list[list[dict[str, Any]]], limit: int
+        query: str,
+        rankings: list[list[dict[str, Any]]],
+        limit: int,
+        per_document: int | None = None,
     ) -> list[dict[str, Any]] | None:
         """Rerank the candidates of several collections; ``None`` on any failure.
 
@@ -1110,8 +1285,11 @@ def register_tools(
         request carries text of a class above the one it names; the scores of
         one reranker are comparable across requests.
         """
+        pool = retrieval.fuse_ranked(rankings, sum(len(ranking) for ranking in rankings))
+        if per_document is not None:
+            pool = retrieval.candidates_per_document(pool, per_document, reranker.candidates)
         by_class: dict[str, list[dict[str, Any]]] = {}
-        for hit in retrieval.fuse_ranked(rankings, reranker.candidates):
+        for hit in pool[: reranker.candidates]:
             by_class.setdefault(hit["_class"], []).append(hit)
         reranked: list[dict[str, Any]] = []
         for data_class, hits in by_class.items():
@@ -1208,9 +1386,12 @@ def register_tools(
         vector: list[float],
         limit: int,
         effective_filter: dict[str, Any] | None,
+        hybrid: bool | None = None,
     ) -> list[dict[str, Any]]:
-        """Dense or hybrid hits of ``collection``, with payload."""
-        hybrid = await _is_hybrid(collection)
+        """Dense or hybrid hits of ``collection``, with payload; as the collection
+        allows, unless ``hybrid`` says which."""
+        if hybrid is None:
+            hybrid = await _is_hybrid(collection)
         async with qdrant_client(qdrant_url, token.token) as client:
             return await retrieval.query_text(
                 client,
@@ -1221,6 +1402,39 @@ def register_tools(
                 limit=limit,
                 query_filter=effective_filter,
             )
+
+    async def _require_phrases(collection: str) -> None:
+        """Refuse a phrase search the index cannot answer: Qdrant would match
+        something else, and an empty result would look like an answer."""
+        async with qdrant_client(qdrant_url, service_token_factory()) as client:
+            if not await retrieval.supports_phrases(client, collection, text_field):
+                raise ToolError(
+                    f"phrase_not_supported: collection '{collection}' has no full-text index "
+                    "made for phrases"
+                )
+
+    async def _whole_document(
+        token: QdrantToken, collection: str, source: str, fields: list[str]
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        """``(chunks, truncated, redact)`` of a document the caller may read."""
+        effective_filter, deny_all, redact = await _read_filter(token, collection, None)
+        chunks: list[dict[str, Any]] = []
+        truncated = False
+        if not deny_all:
+            async with qdrant_client(qdrant_url, token.token) as client:
+                chunks, truncated = await retrieval.document_chunks(
+                    client,
+                    collection=collection,
+                    source=source,
+                    rights=effective_filter,
+                    fields=fields,
+                    max_chunks=_MAX_DOCUMENT_CHUNKS,
+                )
+        if not chunks:
+            raise ToolError(
+                f"not_found: no readable document of that source in collection '{collection}'"
+            )
+        return chunks, truncated, redact
 
     async def _ensure_text_index(token: QdrantToken, collection: str) -> None:
         """Create the full-text index on the text field; global manage only.
@@ -1376,10 +1590,12 @@ def register_tools(
         }
         return {name: collection_class(found.get(name)) for name in collections}
 
-    async def _guard_class(collection: str, operation: str) -> str:
-        """The class of ``collection``; refused when above the route class."""
+    async def _guard_class(collection: str, operation: str) -> tuple[str, str | None]:
+        """The class of ``collection`` and the class stored with it (``None``:
+        none); refused when the class is above the route class."""
+        meta = await _read_meta(collection)
         data_class = collection_class(
-            await _read_meta(collection),
+            meta,
             # A personal collection without an entry or a class keeps its own.
             default=settings.personal_data_class if is_personal(collection)
             else DEFAULT_COLLECTION_CLASS,
@@ -1406,15 +1622,17 @@ def register_tools(
                 f"{CLASS_EXCEEDED}: collection '{collection}' holds data of class "
                 f"'{data_class}', above the route class '{route}' of this request"
             )
-        return data_class
+        return data_class, stored_class(meta)
 
     async def _audited_read(
         operation: str,
         collection: str,
         data_class: str,
+        stored: str | None,
         run: Callable[[], Awaitable[tuple[dict[str, Any], int]]],
-    ) -> dict[str, Any]:
-        """Run a read and leave its row: the hit count, never a query or content."""
+    ) -> dict[str, Any] | ToolResult:
+        """Run a read and leave its row: the hit count, never a query or content.
+        The result names ``stored``, the class stored with the collection."""
         ref = _collection_ref(collection)
         try:
             answer, count = await run()
@@ -1424,13 +1642,16 @@ def register_tools(
                          error_code=code)  # fmt: skip
             raise
         await _audit(operation, "read", "allowed", ref=ref, data_class=data_class, count=count)
-        return answer
+        return named(answer, stored)
 
-    def _fenced(results: list[dict[str, Any]]) -> dict[str, Any]:
-        """``{results}`` with every hit fenced, and the marker in ``fence``."""
+    def _fenced(
+        results: list[dict[str, Any]], also: tuple[str, ...] = ()
+    ) -> dict[str, Any]:
+        """``{results}`` with every hit fenced, and the marker in ``fence``;
+        ``also`` names further payload fields to wrap."""
         if not fence_on:
             return {"results": results}
-        fence = Fence(fence_fields)
+        fence = Fence([*fence_fields, *also])
         return {"results": fence.hits(results), "fence": fence.describe()}
 
     def _identity_applies(token: QdrantToken, collection: str) -> bool:
@@ -1625,6 +1846,8 @@ def register_tools(
         search_my_collections,
         search_collection_by_keyword,
         read_document,
+        outline_document,
+        check_quotes,
         upsert_points,
         delete_points,
         upsert_documents,

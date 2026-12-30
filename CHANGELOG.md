@@ -12,6 +12,56 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Notable changes are collected here until the next release is cut. -->
 
+## [0.8.0] - 2026-12-29
+
+A feature release. Grants, the ACL, the collections and every setting of 0.7.0
+are used as they are, and there is no new setting. A client that checks the
+declared operations sees two new ones and three in version 2.
+
+### Added
+- `check_quotes`: whether quotations stand in a document word for word, with the
+  chunk and the pages to cite. Compares text, asks no model and returns no text.
+  A number counts as a whole, and a quotation has at most ten parts around `...`.
+  The work and the text of one call are limited; quotations it does not reach are
+  answered `not_checked`, with `complete: false`.
+- `outline_document`: the headings of a document in order (payload field
+  `section`), to read a part with `read_document`. The headings are fenced like
+  other document text.
+- `max_per_document` for `search_collection_by_text` and
+  `search_my_collections`, so a long document does not crowd out the others.
+- `mode` and `rerank` for `search_collection_by_text` choose how one call is
+  searched; the answer names what was used.
+- `phrase` for `search_collection_by_keyword`. A full-text index this server
+  creates now supports phrases; one that exists is left as it is. A dropped one
+  is created again by the next phrase search of a caller with global manage.
+- `list_documents` answers with `truncated`.
+- A result that carries content of a collection names its data class in
+  `_meta["papaia/data_class"]`: the searches, `scroll_collection`,
+  `read_document`, `outline_document`, `check_quotes`, `list_documents` and the
+  personal reads. The class is the one stored with the collection, the
+  highest one where `search_my_collections` searched several, and
+  `professional_secret` for a value off the scale. Where a collection has no
+  stored class, the result names none.
+- `list_collections` and `get_collection_info` name `internal` in
+  `_meta["papaia/data_class"]`, whatever the classes of the collections: their
+  results describe collections and carry none of their content.
+  `describe_access` and `check_access`, which answer with names and rights,
+  name it too.
+- `upsert_points`, `delete_points`, `upsert_documents`, `grant_access`,
+  `revoke_access`, `set_collection_class` and `refresh_acl` name `internal`
+  there too, also for a collection without a stored class: they answer with
+  status, ids, counts, classes or the grant they were given.
+  `add_personal_document` and `delete_personal_document` name the class stored
+  with the personal collection, `PERSONAL_DATA_CLASS` where there is none, and
+  `erase_personal_data` always the latter. A client that counts a result
+  without a class as the highest one no longer does so for these answers.
+
+### Changed
+- `search_collection_by_text`, `search_my_collections` and
+  `search_collection_by_keyword` are operations of version 2: every new
+  parameter is optional, calls without them are answered as before.
+- The server builds and checks with papaia-kit 0.6.0.
+
 ## [0.7.0] - 2026-12-23
 
 A feature release, the first after 0.5.3; the version 0.6.0 was not released
@@ -318,7 +368,8 @@ search (on by default, only for collections with the sparse vector
   LLM to use `list_documents` for inventory questions and forbids fabricating
   document names
 
-[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.7.0...main
+[Unreleased]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.8.0...main
+[0.8.0]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.3...v0.7.0
 [0.5.3]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Fidonis/qdrant-mcp-rbac/compare/v0.5.1...v0.5.2
