@@ -3,6 +3,7 @@
   "audience": "mcp-qdrant",
   "client_effects": {
     "list_collections": "r",
+    "list_my_collections": "r",
     "get_collection_info": "r",
     "search_collection": "r",
     "search_collection_by_text": "r",
@@ -34,6 +35,20 @@
   "operations": [
     {
       "name": "list_collections",
+      "version": 1,
+      "effect": "read",
+      "retry": "safe",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "output_schema": {
+        "type": "object"
+      }
+    },
+    {
+      "name": "list_my_collections",
       "version": 1,
       "effect": "read",
       "retry": "safe",

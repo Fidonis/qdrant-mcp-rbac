@@ -33,6 +33,7 @@ qdrant-mcp-rbac/
 │   │   ├── server.py       # FastMCP instance; Starlette app assembly
 │   │   ├── tools.py        # MCP tool definitions (data tools + admin tools)
 │   │   ├── documents.py    # Text embedded on the server: point ids, batches, class header
+│   │   ├── overview.py     # list_my_collections: the items of a start page list
 │   │   ├── operations.json # Declared operations of catalog entry qdrant.collections
 │   │   ├── operations.py   # Loads them; checks every call against its input schema
 │   │   ├── personal.py     # Personal tools: own documents, export and erase by subject
@@ -239,6 +240,7 @@ uv run pytest -q
 | `tests/test_extract_tika.py` | PDF, DOCX and ODT against a real Apache Tika server, damaged files (skipped without `TIKA_URL`) |
 | `tests/test_operations.py` | Declared operations: `tools/list` against `operations.json`, annotations, unchanged parameters, `invalid_input` refusals, every tool answering |
 | `tests/test_hybrid.py` | Hybrid query (rights filter on every prefetch), dense fallback, class header, keyword search, full-text index only for global manage |
+| `tests/test_list_my_collections.py` | `list_my_collections`: grants to roles, groups and persons, the empty list, titles and keys, ten items and the total, collections above the route class left out; against a real Qdrant too (skipped without one) |
 | `tests/test_my_collections.py` | `search_my_collections`: readable collections only, rights per collection, models, refusals, skips, rank fusion, the caller's own personal collection (owner filter, `personal` marker, skipped above the route class) |
 | `tests/test_quoting.py` | `check_quotes` and `outline_document`: what counts as the same words, elisions, chunk borders and gaps, the limited work of one call, rights and classes, no text in the answer |
 | `tests/test_result_class.py` | `_meta["papaia/data_class"]`: every read and personal tool with and without a stored class, off-scale values, the highest class over several collections, the fixed class of the collection descriptions, of the answers about one's own rights and of the answers to a change, every other tool on a list with its reason |
@@ -439,8 +441,8 @@ All settings are loaded via Pydantic Settings in `config.py`. See `docker/.env.e
   checked as. A read of one collection goes through `_audited_read`, which takes
   the stored class from `_guard_class`. Three kinds of results name the
   fixed `DESCRIPTION_CLASS` instead: those that only describe collections
-  (`list_collections`, `get_collection_info`), those that answer about the
-  caller's own rights (`describe_access`, `check_access`) and those that only
+  (`list_collections`, `list_my_collections`, `get_collection_info`), those
+  that answer about the caller's own rights (`describe_access`, `check_access`) and those that only
   confirm a change with status, ids, counts, classes or the caller's own grant
   (`upsert_points`, `delete_points`, `upsert_documents`, `grant_access`,
   `revoke_access`, `set_collection_class`, `refresh_acl`). Never give it to a

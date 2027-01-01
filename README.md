@@ -553,6 +553,7 @@ This applies to global manage as well: the route class protects the model, not
 the person. The grant check comes first, so a caller without a grant learns
 nothing about the class. `list_collections` names the class of each listed
 collection (`data_classes`) and the route class of the request (`route_class`);
+`list_my_collections` leaves a collection above the route class out;
 `get_collection_info` adds `data_class`. `describe_access` keeps its standard
 shape (`{scopes, as_of}`, rights only).
 
@@ -580,10 +581,10 @@ content. The searches (`search_collection`,
 - `search_my_collections` names the highest class of the collections it searched
   (the ones in `collections`), with or without a hit among them. If one of them
   has no stored class, the result names none.
-- `list_collections` and `get_collection_info` describe collections and hand
-  over none of their content. Their results always name `internal`, whatever
-  the classes of the collections; the answer itself still says the class of
-  each.
+- `list_collections`, `list_my_collections` and `get_collection_info` describe
+  collections and hand over none of their content. Their results always name
+  `internal`, whatever the classes of the collections. The answers of
+  `list_collections` and `get_collection_info` still say the class of each.
 - `describe_access` and `check_access` answer with names, rights and yes or no.
   Their results always name `internal` too.
 - The tools that change something answer with status, ids, counts, classes or
@@ -703,6 +704,7 @@ src/                       # uv project: the FastMCP server
     operations.json        # declared operations: names, effects, input schemas
     operations.py          # loads them; checks every call against its schema
     access.py              # describe_access / check_access: the caller's own rights
+    overview.py            # list_my_collections: the items of a start page list
     client_effects.py      # effects released per calling client (azp)
     middleware.py          # ASGI auth middleware: OIDC → Qdrant JWT
     fence.py               # retrieved text fenced as data, control tokens removed
@@ -910,6 +912,7 @@ counts as left out. The MCP tool annotations follow the declared effect (`read`,
 | Tool | Required access |
 |---|---|
 | `list_collections` | (any) — returns only collections the caller can read, with their data classes |
+| `list_my_collections` | (any) — the collections the caller can read, as a short list of titles |
 | `get_collection_info` | `r` on the target collection |
 | `search_collection` | `r` on the target collection |
 | `search_collection_by_text` | `r` on the target collection |
@@ -923,6 +926,29 @@ counts as left out. The MCP tool annotations follow the declared effect (`read`,
 | `upsert_points` | `rw` on the target collection |
 | `delete_points` | `rw` on the target collection |
 | `upsert_documents` | `rw` on the target collection |
+
+**Overview of one's collections.** `list_my_collections` takes no arguments and
+answers `{items, total}`, the shape a `list` widget of the papaia start page
+reads:
+
+```json
+{"items": [{"title": "Project files", "key": "projects"}], "total": 1}
+```
+
+- `items` holds at most ten collections the caller may read, through a grant to a
+  role, a group (`group:<path>`) or the person (`user:<sub>`), or all of them
+  with global manage, ordered by title. A caller without any gets an empty list.
+  Grants on collections that do not exist and the personal collection are not
+  listed (`list_personal_documents` covers the latter).
+- `total` counts all of these collections, the ones beyond the tenth included.
+- `title` is the field `title` of the collection's entry in `_collection_meta`,
+  as one line of at most 200 characters, and the collection name where the entry
+  has no usable one. No tool of this server sets it: whoever looks after the
+  collection writes it into the entry, merged (`set_payload`) like `data_class`.
+- `key` is the collection name, left out where it does not match
+  `[A-Za-z0-9-]{1,64}`.
+- A collection above the [route class](#data-classes) of the request is neither
+  listed nor counted in `total`.
 
 `search_collection_by_text` accepts a natural-language query, embeds it via
 the configured OpenAI-compatible endpoint using the model recorded at
@@ -1161,7 +1187,7 @@ reads within the person's rights and nothing else, even when the person holds
 
 | Effect | Tools |
 |---|---|
-| `r` | `list_collections`, `get_collection_info`, `search_collection`, `search_collection_by_text`, `scroll_collection`, `list_documents`, `search_my_collections`, `search_collection_by_keyword`, `read_document`, `outline_document`, `check_quotes`, `list_personal_documents`, `search_personal_documents`, `export_personal_documents`, `describe_access`, `check_access` |
+| `r` | `list_collections`, `list_my_collections`, `get_collection_info`, `search_collection`, `search_collection_by_text`, `scroll_collection`, `list_documents`, `search_my_collections`, `search_collection_by_keyword`, `read_document`, `outline_document`, `check_quotes`, `list_personal_documents`, `search_personal_documents`, `export_personal_documents`, `describe_access`, `check_access` |
 | `w` | `upsert_points`, `upsert_documents`, `add_personal_document` |
 | `d` | `delete_points`, `delete_personal_document` |
 | `manage` (letter `m`) | `list_acl`, `grant_access`, `revoke_access`, `refresh_acl`, `set_collection_class`, `export_personal_data`, `erase_personal_data` |

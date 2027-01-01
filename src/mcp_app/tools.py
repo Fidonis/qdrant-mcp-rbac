@@ -62,7 +62,7 @@ from qdrant import meta as qmeta
 from qdrant.client import qdrant_client
 from qdrant.names import reaches_qdrant_as_written
 
-from . import access, audit_ref, personal, quoting, retrieval
+from . import access, audit_ref, overview, personal, quoting, retrieval
 from . import documents as docs
 from .audit import AuditLog, Effect, Result, build_row, correlation_id
 from .client_effects import client_effects_from_settings, make_gate
@@ -164,6 +164,36 @@ def register_tools(
             "route_class": _route_class(),
         }
         return named(answer, DESCRIPTION_CLASS)
+
+    async def list_my_collections() -> dict[str, Any] | ToolResult:
+        """List the collections you may read, for an overview such as a start page.
+
+        ``items`` holds at most ten of them, ordered by title, each with its
+        ``title`` (the ``title`` of the collection's metadata entry, else its
+        name) and, where the name fits, ``key`` (the name). ``total`` counts all
+        of them. A collection above the route class of the request is left out
+        and not counted. Your personal collection is not listed, see
+        ``list_personal_documents``.
+        """
+        token = _require_qdrant_token()
+        # One refusal for both reads: what Qdrant says about a failure is for
+        # the log of the server, not for a start page.
+        try:
+            readable = await _readable_collections(token)
+            # A grant may name a collection that does not exist (any more).
+            if readable and not token.has_global_manage:
+                existing = set(await _existing_collections())
+                readable = [name for name in readable if name in existing]
+            metas = await _metas_of(readable)
+        except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
+            logger.warning(
+                "Could not read the collections or their data classes: %s",
+                exc.__class__.__name__,
+            )
+            raise ToolError(
+                "unavailable: the collections or their data classes cannot be read; try again"
+            ) from None
+        return named(overview.overview(metas, _route_class()), DESCRIPTION_CLASS)
 
     async def get_collection_info(collection: str) -> dict[str, Any] | ToolResult:
         """Return metadata for a single collection, with its data class. Requires
@@ -1568,6 +1598,11 @@ def register_tools(
 
     async def _classes_of(collections: list[str]) -> dict[str, str]:
         """The data class of each collection, read in one call."""
+        metas = await _metas_of(collections)
+        return {name: collection_class(meta) for name, meta in metas.items()}
+
+    async def _metas_of(collections: list[str]) -> dict[str, dict[str, Any] | None]:
+        """The metadata entry of each collection (``None``: none), read in one call."""
         if not collections:
             return {}
         ids = {qmeta.meta_point_id(name): name for name in collections}
@@ -1588,7 +1623,7 @@ def register_tools(
             for point in points
             if str(point.id) in ids
         }
-        return {name: collection_class(found.get(name)) for name in collections}
+        return {name: found.get(name) for name in collections}
 
     async def _guard_class(collection: str, operation: str) -> tuple[str, str | None]:
         """The class of ``collection`` and the class stored with it (``None``:
@@ -1838,6 +1873,7 @@ def register_tools(
 
     tools: list[Callable[..., Any]] = [
         list_collections,
+        list_my_collections,
         get_collection_info,
         search_collection,
         search_collection_by_text,

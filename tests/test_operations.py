@@ -77,6 +77,8 @@ ADDED_PARAMETERS: dict[str, set[str]] = {
 }
 # Added in 0.7.0 (with the data class).
 ADDED_06 = {"set_collection_class"}
+# Read tools added in 0.9.0.
+TOOLS_09: dict[str, dict[str, bool]] = {"list_my_collections": {}}
 
 
 @pytest.fixture
@@ -91,8 +93,9 @@ def test_declaration_names_every_tool_once() -> None:
     assert data["entry"] == "qdrant.collections"
     assert data["audience"] == "mcp-qdrant"
     names = [op["name"] for op in data["operations"]]
-    assert len(names) == len(set(names)) == 15 + len(TOOLS_07) + len(TOOLS_TEXT) + len(TOOLS_08)
-    assert set(names) == set(TOOLS_04) | STANDARD | ADDED_06 | set(TOOLS_07) | set(TOOLS_TEXT) | set(TOOLS_08)
+    added = [TOOLS_07, TOOLS_TEXT, TOOLS_08, TOOLS_09]
+    assert len(names) == len(set(names)) == 15 + sum(map(len, added))
+    assert set(names) == set(TOOLS_04) | STANDARD | ADDED_06 | set().union(*added)
 
 
 async def test_tools_list_reports_exactly_the_declared_operations(
@@ -120,7 +123,9 @@ async def test_annotations_follow_effect_and_retry(tools: dict[str, Any]) -> Non
 
 
 async def test_tools_of_04_keep_their_parameters(tools: dict[str, Any]) -> None:
-    for name, parameters in {**TOOLS_04, **TOOLS_07, **TOOLS_TEXT, **TOOLS_08}.items():
+    for name, parameters in {
+        **TOOLS_04, **TOOLS_07, **TOOLS_TEXT, **TOOLS_08, **TOOLS_09
+    }.items():
         schema = tools[name]["inputSchema"]
         added = ADDED_PARAMETERS.get(name, set())
         assert set(schema.get("properties", {})) == set(parameters) | added, name
