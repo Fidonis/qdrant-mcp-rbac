@@ -334,6 +334,7 @@ async def test_a_refused_description_names_no_class(mcp_client: Any) -> None:
 
 DESCRIPTIONS: list[tuple[str, dict[str, Any]]] = [
     ("list_collections", {}),
+    ("list_my_collections", {}),
     ("get_collection_info", {"collection": "c"}),
 ]
 CONTENT_WRITES: list[tuple[str, dict[str, Any]]] = [

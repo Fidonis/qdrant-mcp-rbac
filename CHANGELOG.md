@@ -12,6 +12,13 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Notable changes are collected here until the next release is cut. -->
 
+### Added
+- `list_my_collections`: the collections the caller may read as `items` of
+  `title` and `key`, at most ten, with the `total`, for a list on a start page.
+  The title is the field `title` of the collection's `_collection_meta` entry,
+  else the collection name. A collection above the route class of the request is
+  neither listed nor counted.
+
 ## [0.8.0] - 2026-12-29
 
 A feature release. Grants, the ACL, the collections and every setting of 0.7.0

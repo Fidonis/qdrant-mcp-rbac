@@ -4,12 +4,13 @@ Each data collection gets exactly one point in this collection describing
 the embedding configuration used at ingestion time:
 
     {"collection": "<name>", "embedding_model": "<model>", "vector_dimension": <int>,
-     "data_class": "<class>"}
+     "data_class": "<class>", "title": "<title>"}
 
 ``data_class`` is optional; a collection without it is ``internal``
-(:mod:`auth.data_class`). Writers of the entry must merge their fields with
-``set_payload`` or keep ``data_class`` when they replace the point, or a
-re-ingest silently lowers the class.
+(:mod:`auth.data_class`). ``title`` is optional as well: the name a person
+reads for the collection (:mod:`mcp_app.overview`). Writers of the entry must
+merge their fields with ``set_payload`` or keep the fields they do not own when
+they replace the point, or a re-ingest silently lowers the class.
 
 The MCP server reads this entry before embedding a text query so it can use
 the same model that produced the collection's vectors. Bootstrap writes it
