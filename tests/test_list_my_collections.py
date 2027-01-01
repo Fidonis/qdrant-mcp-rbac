@@ -6,7 +6,7 @@ from typing import Any
 import httpx
 import pytest
 from conftest import ADMIN_ROLE, FakeQdrant, error_text, structured
-from qdrant_client.http.exceptions import UnexpectedResponse
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from qdrant_client.models import Distance, VectorParams
 from test_documents_qdrant import QDRANT_URL, SECRET, _world
 
@@ -216,6 +216,35 @@ async def test_classes_that_cannot_be_read_refuse_the_call(mcp_client: Any) -> N
     text = error_text(result)
     assert text.startswith("unavailable:")
     assert "payroll" not in text
+
+
+@pytest.mark.parametrize("roles", [("team",), (ADMIN_ROLE,)])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        UnexpectedResponse(
+            status_code=500,
+            reason_phrase="error",
+            content=b'{"status": {"error": "detail of the store"}}',
+            headers=httpx.Headers(),
+        ),
+        ResponseHandlingException(httpx.ConnectError("refused by http://store.internal:6333")),
+    ],
+    ids=["refused", "unreachable"],
+)
+async def test_collections_that_cannot_be_listed_refuse_the_call(
+    mcp_client: Any, roles: tuple[str, ...], failure: Exception
+) -> None:
+    async with mcp_client(list(roles), {"team": _read("payroll")}, ["payroll"]) as (mcp, qdrant):
+
+        async def get_collections() -> Any:
+            raise failure
+
+        qdrant.get_collections = get_collections  # type: ignore[method-assign]
+        result = await mcp.call("list_my_collections", {})
+    text = error_text(result)
+    assert text.startswith("unavailable:")
+    assert "detail" not in text and "store.internal" not in text
 
 
 async def test_without_a_metadata_collection_the_names_are_listed(mcp_client: Any) -> None:

@@ -176,20 +176,22 @@ def register_tools(
         ``list_personal_documents``.
         """
         token = _require_qdrant_token()
-        readable = await _readable_collections(token)
-        # A grant may name a collection that does not exist (any more).
-        if readable and not token.has_global_manage:
-            existing = set(await _existing_collections())
-            readable = [name for name in readable if name in existing]
+        # One refusal for both reads: what Qdrant says about a failure is for
+        # the log of the server, not for a start page.
         try:
+            readable = await _readable_collections(token)
+            # A grant may name a collection that does not exist (any more).
+            if readable and not token.has_global_manage:
+                existing = set(await _existing_collections())
+                readable = [name for name in readable if name in existing]
             metas = await _metas_of(readable)
         except (UnexpectedResponse, ResponseHandlingException, httpx.HTTPError) as exc:
             logger.warning(
-                "Could not read the data classes of the collections: %s",
+                "Could not read the collections or their data classes: %s",
                 exc.__class__.__name__,
             )
             raise ToolError(
-                "unavailable: the data classes of the collections cannot be read; try again"
+                "unavailable: the collections or their data classes cannot be read; try again"
             ) from None
         return named(overview.overview(metas, _route_class()), DESCRIPTION_CLASS)
 

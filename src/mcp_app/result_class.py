@@ -10,7 +10,8 @@ Three kinds of results hold nothing from the stored documents and name the fixed
 class :data:`DESCRIPTION_CLASS`, whatever class the collection has or lacks:
 
 * those that only describe collections (``list_collections``,
-  ``get_collection_info``): names, classes, counts and the configuration;
+  ``list_my_collections``, ``get_collection_info``): names, titles, classes,
+  counts and the configuration;
 * those that answer about the caller's own rights (``describe_access``,
   ``check_access``): names, rights and yes or no;
 * those that only confirm a change (``upsert_points``, ``delete_points``,
